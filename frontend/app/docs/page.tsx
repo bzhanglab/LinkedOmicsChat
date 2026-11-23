@@ -393,8 +393,8 @@ export default function DocsPage() {
                     sources, not proof that a drug would work. Subtypes such as ER-positive breast cancer are not
                     separated. Breast cancer has gaps: CPTAC has no normal breast tissue or breast survival data, and
                     LinkedOmics Targets has no breast cell lines, so even established targets such as ERBB2 and CDK4
-                    can come back as insufficient data there. TCGA protein (RPPA) data is left out while the TCGA
-                    service returns the same protein values for different genes.
+                    can come back as insufficient data there. TCGA protein (RPPA) data is left out, because the RPPA
+                    source files give some genes identical or misaligned values.
                 </P>
 
                 <BackToTop />
