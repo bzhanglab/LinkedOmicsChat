@@ -44,7 +44,6 @@ _ORGANS = {"BRCA": "breast", "CCRCC": "renal|kidney", "COAD": "colon|colorectal"
            "HNSCC": "head and neck|oral", "LSCC": "lung", "LUAD": "lung", "OV": "ovar", "PDAC": "pancrea",
            "UCEC": "endometri|uter"}
 
-CLAIM_TYPES = ("tumor_vs_normal", "survival", "copy_number", "treatment_response")
 DIRECTIONS = ("higher_in_tumor", "lower_in_tumor", "no_difference", "higher_level_poorer_survival",
               "higher_level_better_survival", "no_association", "amplified", "deleted",
               "higher_level_better_response", "higher_level_worse_response")
@@ -111,13 +110,22 @@ def _parse(text: str) -> List[Dict[str, Any]]:
     return [c for c in claims if isinstance(c, dict)]
 
 
+# The directions each claim type can take; a reply pairing them otherwise is dropped
+_TYPE_DIRECTIONS = {
+    "tumor_vs_normal": ("higher_in_tumor", "lower_in_tumor", "no_difference"),
+    "survival": ("higher_level_poorer_survival", "higher_level_better_survival", "no_association"),
+    "copy_number": ("amplified", "deleted"),
+    "treatment_response": ("higher_level_better_response", "higher_level_worse_response"),
+}
+
+
 def claims_from_abstract(gene: str, cancer: str, article: Dict[str, Any], raw: str) -> List[Dict[str, Any]]:
-    """The usable claims in one model reply: a known type and direction, a quote found in the abstract."""
+    """The usable claims in one model reply: a known type with one of its directions, a quote found in the abstract."""
     abstract = _squash(article.get("abstract"))
     out = []
     for c in _parse(raw):
         quote = _squash(c.get("quote")).rstrip(".")
-        if c.get("claim_type") not in CLAIM_TYPES or c.get("direction") not in DIRECTIONS or not quote or quote not in abstract:
+        if c.get("direction") not in _TYPE_DIRECTIONS.get(c.get("claim_type"), ()) or not quote or quote not in abstract:
             continue
         out.append({
             "pmid": article.get("pmid"), "year": article.get("year"), "title": article.get("title"),
@@ -237,7 +245,9 @@ def compare_claim(claim: Dict[str, Any], evidence: Dict[str, Any]) -> Dict[str, 
     if not tested:
         gaps = sorted({l["note"].replace("this cancer", investigation.CANCER_NAMES[cancer]) for l in group
                        if l["status"] == "no_data" and "this cancer" in l["note"]})
-        return verdict("cant_test", "; ".join(gaps) or "no data for this gene", [investigation._result_text(l) for l in group])
+        failed = any(l["status"] == "failed" for l in group)
+        return verdict("cant_test", "; ".join(gaps) or ("the data analyses failed" if failed else "no data for this gene"),
+                       [investigation._result_text(l) for l in group])
     results = [investigation._result_text(l) for l in tested]
     want = _EXPECTED[claim["direction"]]
     significant = [l for l in tested if l["significant"] and l["direction"]]
@@ -354,8 +364,14 @@ def report_markdown(result: Dict[str, Any], papers: int) -> str:
     """The literature check's report: counts, a table of the findings compared, the findings it could not
     test, and the caveats. Built from the verdicts alone, so the written summary cannot change them."""
     gene, cancer = result["gene"], result["cancer"]
-    out = [f"## Literature check: {gene} in {investigation.CANCER_NAMES[cancer]} ({cancer})", "",
-           f"**{_counts_line(result, papers)}.**", ""]
+    out = [f"## Literature check: {gene} in {investigation.CANCER_NAMES[cancer]} ({cancer})", ""]
+    if result.get("search_failed"):
+        return "\n".join(out + ["**The PubMed search failed, so no papers were read.** Try again in a moment; "
+                                 "the data analyses are below."])
+    out += [f"**{_counts_line(result, papers)}.**", ""]
+    if result.get("failed_reads"):
+        n = result["failed_reads"]
+        out += [f"_{n} model call{'s' if n != 1 else ''} reading these abstracts failed, so some findings may be missing._", ""]
     compared = sorted((c for c in result["claims"] if c["verdict"] != "cant_test"),
                       key=lambda c: _VERDICT_ORDER.index(c["verdict"]))
     if compared:

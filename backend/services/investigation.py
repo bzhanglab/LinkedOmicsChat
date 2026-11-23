@@ -200,12 +200,25 @@ def _tcga_survival(result: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _profile_info(profile: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The gene's LinkedOmics Targets entry, or None for a gene Targets does not list, which comes back
+    as {"result": "No target information found"}."""
+    info = (profile or {}).get("result") or profile
+    return info if isinstance(info, dict) else None
+
+
+_NOT_IN_TARGETS = "Not in LinkedOmics Targets"
+
+
 def _dependency(profile: Optional[Dict[str, Any]], cancer: str) -> Dict[str, Any]:
     if _is_error(profile):
         return _failed("dependency", "LinkedOmics Targets", "cell lines", profile)
     if cancer in SOURCE_GAPS[("dependency", "cell lines")][0]:
         return _no_data("dependency", "LinkedOmics Targets", "cell lines", cancer)
-    text = (profile.get("result") or profile).get("cell_line_dependency") or ""
+    info = _profile_info(profile)
+    if info is None:
+        return _line("dependency", "LinkedOmics Targets", "cell lines", "no_data", note=_NOT_IN_TARGETS)
+    text = info.get("cell_line_dependency") or ""
     dependent = [c.strip() for c in text.split(":", 1)[1].split(",")] if text.startswith("Dependent cell lines:") else []
     return _line("dependency", "LinkedOmics Targets", "cell lines", "tested", direction=1 if cancer in dependent else None,
                  note=f"Dependent in {len(dependent)} of {_DEPENDENCY_COHORTS} cancers with cell-line data")
@@ -219,7 +232,9 @@ def _targets_calls(profile: Optional[Dict[str, Any]], cancer: str) -> List[Dict[
              ("copy_number", "driver (call)", "cnv_driver", "CNV driver in: "))
     if _is_error(profile):
         return [_failed(line, "LinkedOmics Targets", layer, profile) for line, layer, _, _ in calls]
-    info = profile.get("result") or profile
+    info = _profile_info(profile)
+    if info is None:
+        return [_line(line, "LinkedOmics Targets", layer, "no_data", note=_NOT_IN_TARGETS) for line, layer, _, _ in calls]
     out = []
     for line, layer, field, prefix in calls:
         if line == "tumor_vs_normal" and cancer in SOURCE_GAPS[("tumor_vs_normal", "protein")][0]:
@@ -282,11 +297,11 @@ def rate_line(lines: List[Dict[str, Any]], line: str, question: str) -> Dict[str
     """Rate survival (or any line without a LinkedOmics Targets call) from its layers' significant results.
 
     strong: significant in the same direction in both CPTAC and TCGA; moderate: p < 0.01 in one
-    source only; weak: p < 0.05 in one source only; against: significant only in the opposite
-    direction; mixed: both. For a prognostic marker either direction is a marker, so significant
-    results in opposite directions make the line mixed. For a target, only higher levels with
-    poorer survival count; better survival is no argument against a target, since patients whose
-    tumors carry an established one are often treated for it (HER2-positive breast cancer).
+    source only; weak: p < 0.05 in one source only. For a prognostic marker either direction is a
+    marker, so significant results in opposite directions make the line mixed. For a target, only
+    higher levels with poorer survival count; better survival is no argument against a target, since
+    patients whose tumors carry an established one are often treated for it (HER2-positive breast
+    cancer), so it is shown as no association with the opposite direction noted.
     """
     layers = [l for l in lines if l["line"] == line and l["layer"] in _RATED_LAYERS]
     tested = [l for l in layers if l["status"] == "tested"]
@@ -302,9 +317,7 @@ def rate_line(lines: List[Dict[str, Any]], line: str, question: str) -> Dict[str
         return {**rating, "rating": "no_association"}
     if question == "prognostic" and len({l["direction"] for l in significant}) > 1:
         return {**rating, "rating": "mixed"}
-    support = [l for l in significant if question == "prognostic" or l["direction"] == 1]
-    if len(support) < len(significant):
-        return {**rating, "rating": "mixed" if support else "against"}
+    support = significant
     sources = sorted({l["source"] for l in support})
     best_p = min(l["p"] for l in support)
     if len(sources) >= 2:
@@ -398,11 +411,12 @@ def extract_evidence(gene: str, cancer: str, question: str, tool_results: Dict[s
     lines += _tcga_survival(get("analyze_tcga_survival_associations"))
     if question == "target":
         lines.append(_dependency(profile, cancer))
-        info = (profile or {}).get("result") or profile or {}
-        drugs = [d.strip() for d in str(info.get("drugs") or "").split(";") if d.strip()]
+        info = (None if _is_error(profile) else _profile_info(profile)) or {}
+        # Targets writes "NA" for a gene without drugs or a tier
+        drugs = [d.strip() for d in str(info.get("drugs") or "").split(";") if d.strip() not in ("", "NA")]
         tiers = [t.strip() for t in str(info.get("drug_tiers") or "").split(";")]
-        context["clinical_status"] = {"tier": info.get("tier"), "drugs": [
-            {"name": name, "tier": tiers[i] if i < len(tiers) else None} for i, name in enumerate(drugs)]}
+        context["clinical_status"] = {"tier": None if info.get("tier") in (None, "", "NA") else info["tier"], "drugs": [
+            {"name": name, "tier": tiers[i] if i < len(tiers) else None} for i, name in enumerate(drugs)]} if info else None
         names = {d.lower() for d in drugs}
         context["studies_of_its_drugs"] = [
             s.get("study_id") for s in studies
@@ -591,8 +605,9 @@ def _verdict_reason(evidence: Dict[str, Any]) -> str:
         if rating["direction"]:
             return (f"Higher levels go with {'poorer' if rating['direction'] == 1 else 'better'} survival, "
                     f"in {' and '.join(rating['sources'])}.")
-        return {"mixed": "CPTAC and TCGA disagree on the direction.",
-                "no_association": "No layer is significantly linked to survival."}.get(
+        return {"mixed": "Significant results go in opposite directions.",
+                "no_association": "No layer is significantly linked to survival.",
+                "failed": "The survival analyses failed; try again later."}.get(
             rating["rating"], f"Neither CPTAC nor TCGA has survival data for this gene in {cancer}.")
     with_data = sum(r["rating"] not in ("no_data", "failed") for r in ratings)
     if evidence["verdict"] == "insufficient_data":
@@ -626,10 +641,13 @@ def report_markdown(evidence: Dict[str, Any]) -> str:
         others = len(status["drugs"]) - len(approved)
         drugs = (f"approved oncology drugs {', '.join(approved)}" if approved else "no approved oncology drug")
         drugs += f"; {others} other drug{'s' if others != 1 else ''} in its LinkedOmics Targets profile" if others else ""
+        if not status["drugs"]:
+            drugs = "no drug in its LinkedOmics Targets profile"
         studied = [str(s).removesuffix(".csv") for s in evidence["context"].get("studies_of_its_drugs") or []]
         listed = ", ".join(studied[:3]) + (f" and {len(studied) - 3} more" if len(studied) > 3 else "")
         trials = (f" Trial-linked studies of these drugs in {CANCER_NAMES[cancer]}: {listed}." if studied
-                  else f" No trial-linked study tested them in {CANCER_NAMES[cancer]}." if evidence["trials_cancer"] else "")
+                  else f" No trial-linked study tested them in {CANCER_NAMES[cancer]}." if evidence["trials_cancer"] and status["drugs"]
+                  else "")
         out += ["", f"**Clinical status** (not rated): tier {status['tier'] or 'none'}; {drugs}.{trials}"]
     out += ["", "_Ratings follow fixed rules and cover only these resources. A strong rating means consistent "
                 "signals across sources, not proof of clinical value._"]
@@ -644,7 +662,8 @@ def summary_prompt(evidence: Dict[str, Any]) -> str:
     rows = "\n".join(f"- {label}: {rating}. {'; '.join(_result_text(l) for l in group)}"
                      for label, group, rating in _rows(evidence))
     status = evidence["context"].get("clinical_status")
-    clinical = f"\nClinical status (not rated): tier {status['tier']}; drugs: {', '.join(d['name'] for d in status['drugs'][:8])}." if status else ""
+    clinical = (f"\nClinical status (not rated): tier {status['tier'] or 'none'}; "
+                f"drugs: {', '.join(d['name'] for d in status['drugs'][:8]) or 'none'}.") if status else ""
     return f"""Investigation of {gene} as {asked} in {cancer}. The app has rated each line of evidence with fixed rules; the ratings and the verdict are final.
 
 Verdict: Support in these data: {_VERDICT_LABELS[evidence['verdict']]}. {_verdict_reason(evidence)}

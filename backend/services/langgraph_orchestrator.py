@@ -4707,13 +4707,15 @@ DIRECT RESPONSE RULES:
                               if v.get("_data_status") != "empty" and not k.startswith("literature::")} if investigated or checked
                         else raw_results
                     )
+                    # With nothing left to show, the formatter would write a free reply of its own under
+                    # a report built from rules, so an investigation or literature check skips it
                     formatted = await self._parent._generate_response(
                         effective_query, format_results, session, intent="research", usage_tracker=usage_tracker,
                         # A repeat has no written answer, and draws each multi-gene step as one heatmap;
                         # an investigation's summary is written from its ratings instead
                         summarize=not repeat_plan and not investigated and not checked,
                         combined_min_genes=2 if repeat_plan else None,
-                    )
+                    ) if format_results or not (investigated or checked) else {}
                     if investigated or checked:
                         formatted = {**formatted, "raw_results": raw_results}
                         formatted["message"] = _order_gene_report_sections(
@@ -4741,7 +4743,7 @@ DIRECT RESPONSE RULES:
                     _summary = formatted.get("summary") or ""
                     _placeholder = {"", "No LinkedOmics results.", "No response generated."}
                     msg_out = _msg if _msg.strip() and _msg.strip() not in _placeholder else llm_summary
-                    if not msg_out.strip() and raw_results:
+                    if not msg_out.strip() and raw_results and not (investigated or checked):
                         lines = ["Here are the results from the tools that were called:\n"]
                         for key, val in raw_results.items():
                             tool_name = key.rsplit("#", 1)[0].replace("::", " › ")
@@ -5074,19 +5076,29 @@ DIRECT RESPONSE RULES:
             literature_check.literature_calls(gene, cancer) + literature_check.data_calls(gene, cancer),
             genes=[gene], workflow="literature_check", log_prefix=log_prefix,
         )
-        found = next((v.get("_result") or {} for k, v in state["tool_results"].items()
-                      if k.startswith("literature::search_pubmed_articles")), {})
-        articles = found.get("articles") or []
+        found = next((v.get("_result") for k, v in state["tool_results"].items()
+                      if k.startswith("literature::search_pubmed_articles")), None)
+        articles = (found or {}).get("articles") or []
         usage = {"input_tokens": 0, "output_tokens": 0}
+        failed_reads = []
 
         async def ask(prompt: str) -> str:
-            return await self._parent._invoke_llm_tracked([HumanMessage(content=prompt)], usage_tracker=usage)
+            # One failed call loses one abstract's claims (or one claim), not the whole check
+            try:
+                return await self._parent._invoke_llm_tracked([HumanMessage(content=prompt)], usage_tracker=usage)
+            except Exception as exc:
+                failed_reads.append(exc)
+                logger.warning("%s Model call failed: %s", log_prefix, exc)
+                return ""
 
         claims = []
         if articles and self._parent is not None and self._parent.llm and not settings.MOCK_LLM:
             claims = await literature_check.extract_claims(gene, cancer, articles, ask)
         result = literature_check.compare_claims(claims, gene, cancer, state["tool_results"])
         result.pop("evidence", None)
+        # A search that did not run or failed is said so, not shown as zero papers
+        result["search_failed"] = not isinstance(found, dict) or "error" in found
+        result["failed_reads"] = len(failed_reads)
         state["literature_check"] = {"result": result, "papers": len(articles)}
         # The extraction's model use counts toward the answer, as the agent's would
         state["input_tokens"] = int(state.get("input_tokens") or 0) + usage["input_tokens"]

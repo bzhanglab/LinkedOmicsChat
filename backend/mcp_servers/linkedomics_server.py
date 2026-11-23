@@ -1014,6 +1014,9 @@ def compare_cptac_tumor_normal_expression(protein: str) -> dict[str, Any]:
         f"https://kb.linkedomics.org/data/tn/gene?gene={protein.upper()}&sort=metap&order=asc&offset=0&limit=10",
         timeout=1000,
     )
+    if req.status_code != 200:
+        # A gene without data comes back as 200 with an empty list, so this is the service failing
+        return {"error": f"The CPTAC service returned HTTP {req.status_code}."}
     rna_data = {"status": "unavailable", "data": {}}
     protein_data = {"status": "unavailable", "data": {}}
     if req.status_code == 200:
@@ -1104,6 +1107,9 @@ def analyze_cptac_gene_survival_associations(protein: str) -> dict[str, Any]:
         f"https://kb.linkedomics.org/data/associations/phenotype/gene?phenotype=clinical__overall_survival&gene={protein.upper()}",
         timeout=1000,
     )
+    if req.status_code != 200:
+        # A gene without data comes back as 200 with an empty list, so this is the service failing
+        return {"error": f"The CPTAC service returned HTTP {req.status_code}."}
     rna_data = {"status": "unavailable", "data": {}}
     protein_data = {"status": "unavailable", "data": {}}
     if req.status_code == 200:
@@ -1224,6 +1230,9 @@ def search_gene_response_trials(protein: str) -> dict[str, Any]:
     req = requests.get(
         f"https://trials.linkedomics.org/api/table/gene/{protein.upper()}", timeout=1000
     )
+    if req.status_code != 200:
+        # A gene without data comes back as 200 with an empty list, so this is the service failing
+        return {"error": f"The LinkedOmics Trials service returned HTTP {req.status_code}."}
     if req.status_code == 200:
         ret_val["status"] = "available"
         ret_val["data"] = get_top_n_trials(req.json())
