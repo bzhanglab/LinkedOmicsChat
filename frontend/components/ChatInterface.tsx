@@ -19,7 +19,7 @@ import { GeneListDialog } from "@/components/GeneListDialog"
 import { GeneReportDialog } from "@/components/GeneReportDialog"
 import { InvestigateDialog } from "@/components/InvestigateDialog"
 import { RepeatDialog } from "@/components/RepeatDialog"
-import { repeatableCalls } from "@/lib/repeat"
+import { repeatableCalls, repeatSteps } from "@/lib/repeat"
 import { StaticPlot } from "@/components/StaticPlot"
 import { NetworkPlot } from "@/components/NetworkPlot"
 import { DrugTargetGrid } from "@/components/DrugTargetGrid"
@@ -113,6 +113,8 @@ const markdownComponents = {
 
 // Strip large binary fields from visualizations before storing in React state.
 // png_b64 / svg / csv are served on-demand by StaticPlot's lazy fetch; no need to keep them in memory.
+// The question a repeat sends; its genes and steps go in the request's repeat field
+const REPEAT_PREFIX = "Repeat the analyses for "
 const STRIP_VIZ_KEYS = new Set(["png_b64", "svg", "csv", "nodes", "edges"])
 function stripVizBinary(vizs: AnyVisualization[] | undefined): AnyVisualization[] | undefined {
     if (!vizs?.length) return vizs
@@ -789,6 +791,7 @@ const MessagesPane = memo(function MessagesPane({
     onRequestResubmitEdit,
     isEditingBusy,
     onSend,
+    onRetry,
     onRepeat,
     lastUserQuery,
     streamStatus,
@@ -818,6 +821,7 @@ const MessagesPane = memo(function MessagesPane({
     onRequestResubmitEdit: () => void
     isEditingBusy: boolean
     onSend: (text: string) => void
+    onRetry: () => void
     onRepeat?: (message: ChatMessage) => void
     lastUserQuery: string
     streamStatus: string | null
@@ -872,10 +876,12 @@ const MessagesPane = memo(function MessagesPane({
                         message.role === "user" &&
                         message.turnId != null &&
                         message.turnId === editingTurnId
+                    // A repeat's question is a description; its genes and steps came from the dialog
                     const canEditMessage =
                         message.role === "user" &&
                         !isGuest &&
-                        message.turnId != null
+                        message.turnId != null &&
+                        !message.content.startsWith(REPEAT_PREFIX)
                     const userBubbleWrapperClass = message.role === "user"
                         ? isEditingUserMessage
                             ? "flex min-w-0 w-full max-w-[min(44rem,calc(100%-3rem))] self-end flex-col items-end gap-2"
@@ -925,7 +931,7 @@ const MessagesPane = memo(function MessagesPane({
                                             </div>
                                             <button
                                                 type="button"
-                                                onClick={() => onSend(lastUserQuery)}
+                                                onClick={onRetry}
                                                 disabled={isLoading || !lastUserQuery}
                                                 className="mt-3 flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md bg-red-100 dark:bg-red-900/40 hover:bg-red-200 dark:hover:bg-red-900/70 text-red-800 dark:text-red-300 border border-red-200 dark:border-red-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                             >
@@ -2430,7 +2436,7 @@ export const ChatInterface = memo(function ChatInterface({
     const [investigateDialogOpen, setInvestigateDialogOpen] = useState(false)
     // The tool calls of the answer being repeated for other genes; the dialog is open while set
     const [repeatCalls, setRepeatCalls] = useState<ToolCallRecord[] | null>(null)
-    const handleRepeat = useCallback((message: ChatMessage) => setRepeatCalls(message.toolCalls ?? null), [])
+    const handleRepeat = useCallback((message: ChatMessage) => setRepeatCalls(repeatSteps(message.toolCalls)), [])
     const [isLoading, setIsLoading] = useState(false)
     const [streamStatus, setStreamStatus] = useState<string | null>(null)
     const [isHistoryLoading, setIsHistoryLoading] = useState(false)
@@ -2452,6 +2458,7 @@ export const ChatInterface = memo(function ChatInterface({
     const messageRefs = useRef<(HTMLDivElement | null)[]>([])
     const scrollAreaRootRef = useRef<any>(null)
     const lastUserQueryRef = useRef<string>("")
+    const lastUserExtraRef = useRef<Pick<ChatRequest, "repeat"> | undefined>(undefined)
     const historyLoadTokenRef = useRef(0)
     const adoptedSessionIdRef = useRef<string | null>(null)
     const activeSearchJumpKeyRef = useRef<string | null>(null)
@@ -3061,6 +3068,7 @@ export const ChatInterface = memo(function ChatInterface({
         }
 
         lastUserQueryRef.current = messageText
+        lastUserExtraRef.current = extra  // so Retry sends a repeat again with its genes and steps
 
         const userMessage: ChatMessage = {
             role: "user",
@@ -3450,6 +3458,7 @@ export const ChatInterface = memo(function ChatInterface({
                 onRequestResubmitEdit={handleRequestResubmitEdit}
                 isEditingBusy={isLoading || isTruncating}
                 onSend={handleSend}
+                onRetry={() => void sendMessageText(lastUserQueryRef.current, lastUserExtraRef.current)}
                 onRepeat={handleRepeat}
                 lastUserQuery={lastUserQueryRef.current}
                 streamStatus={streamStatus}
@@ -3564,7 +3573,7 @@ export const ChatInterface = memo(function ChatInterface({
                         attachedList={geneList}
                         onOpenChange={(open) => { if (!open) setRepeatCalls(null) }}
                         onRun={(genes, description) => {
-                            if (repeatCalls) void sendMessageText(`Repeat the analyses for ${description}`, { repeat: { tool_calls: repeatCalls, genes } })
+                            if (repeatCalls) void sendMessageText(`${REPEAT_PREFIX}${description}`, { repeat: { tool_calls: repeatCalls, genes } })
                         }}
                     />
                     <Input

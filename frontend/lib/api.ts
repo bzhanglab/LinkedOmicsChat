@@ -684,7 +684,10 @@ export const chatAPI = {
             let detail = response.statusText
             try {
                 const errBody = await response.json()
-                if (errBody?.detail) detail = errBody.detail
+                // A rejected request (422) lists its problems; show their text, not "[object Object]"
+                const d = errBody?.detail
+                if (typeof d === "string") detail = d
+                else if (Array.isArray(d)) detail = d.map((item: { msg?: string }) => item?.msg).filter(Boolean).join("; ") || detail
             } catch {}
             throw new Error(detail)
         }

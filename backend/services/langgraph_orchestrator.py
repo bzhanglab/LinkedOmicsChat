@@ -38,6 +38,7 @@ from services.mcp_aggregator import MCPAggregator
 from services.number_check import check_numbers
 from mcp_servers.signature_matching import compact_for_model as signature_compact_for_model
 from services.repeat_workflow import (
+    MAX_REPEAT_CALLS,
     MAX_REPEAT_GENES,
     combined_table as repeat_combined_table,
     detail_results as repeat_detail_results,
@@ -5269,10 +5270,13 @@ DIRECT RESPONSE RULES:
                 ))[:MAX_REPEAT_GENES]
                 plan = plan_repeat(list(repeat.get("tool_calls") or []), genes)
                 session = await self._get_session(session_id, user_id, client_ip=client_ip)
-                if not genes or not plan["steps"]:
+                if not genes or not plan["steps"] or len(plan["calls"]) > MAX_REPEAT_CALLS:
                     message = (
                         "None of the genes could be used for a repeat." if not genes
                         else "None of this answer's analyses are about a single gene, so there is nothing to repeat."
+                        if not plan["steps"]
+                        else f"This repeat would run {len(plan['calls'])} analyses; the limit is {MAX_REPEAT_CALLS}. "
+                             "Choose fewer genes."
                     )
                     yield f"data: {json.dumps({'type': 'final', 'content': {'success': True, 'message': message, 'query': query, 'session_id': session['id']}})}\n\n"
                     return

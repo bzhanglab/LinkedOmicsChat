@@ -12,6 +12,10 @@ import statistics
 from typing import Any, Dict, List, Optional, Tuple
 
 MAX_REPEAT_GENES = 10
+# The calls one repeat may run. Tools without a batch version run once per gene, so a gene report
+# repeated for 10 genes runs about 25; the request's tool calls come from the browser, so this is
+# checked here rather than trusted
+MAX_REPEAT_CALLS = 40
 # Per-gene steps without a batch tool draw a section per call, so their details are shown for the first
 # few genes only; the combined table always covers every gene
 DETAIL_GENES = 3

@@ -34,6 +34,20 @@ export function repeatableCalls(calls?: ToolCallRecord[]): ToolCallRecord[] {
     })
 }
 
+/** One call per analysis, as the backend plans a repeat: calls that differ only in their gene (a
+ *  repeat's own per-gene calls) are one step, so repeating a repeat stays within the request's limit. */
+export function repeatSteps(calls?: ToolCallRecord[]): ToolCallRecord[] {
+    const seen = new Set<string>()
+    return repeatableCalls(calls).filter((call) => {
+        const geneArg = BATCH_TOOLS.has(call.tool_id) ? "proteins" : GENE_ARG[call.tool_id]
+        const { [geneArg]: _gene, ...rest } = call.arguments ?? {}
+        const key = JSON.stringify([call.tool_id, rest])
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+    })
+}
+
 /** Calls that ran but are not about one gene (a meta-analysis, an enrichment, a literature search). */
 export function notRepeatableCalls(calls?: ToolCallRecord[]): ToolCallRecord[] {
     const repeatable = new Set(repeatableCalls(calls))
