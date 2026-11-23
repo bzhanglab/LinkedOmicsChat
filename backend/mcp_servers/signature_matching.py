@@ -117,6 +117,13 @@ def refresh_cache(log: Callable[[str], None] = print, pause: float = 0.3) -> dic
         time.sleep(pause)
     if not tables:
         raise RuntimeError("no study tables could be downloaded")
+    if failed and STUDIES_PATH.exists():
+        # A partly failed download would replace a fuller cache for a week; keep it and try at the next start
+        cached = len(json.loads(STUDIES_PATH.read_text()).get("studies") or [])
+        if cached > len(studies):
+            log(f"ClinicalOmicsDB cache kept: {len(failed)} of {len(ids)} studies failed to download, "
+                f"and the cache has {cached}")
+            return {"studies": cached, "failed": failed, "kept": True}
 
     # A study keeps its own current-name entry when it has one; otherwise the old name is renamed
     renames = _current_names({g for values in tables.values() for g in values}, log)
@@ -136,11 +143,12 @@ def refresh_cache(log: Callable[[str], None] = print, pause: float = 0.3) -> dic
             auc[row[gene], column] = a
             fdr[row[gene], column] = f
 
-    # Write both files under temporary names, then swap them in, so a tool call never reads a mix
+    # Write both files under temporary names, then swap them in; a read between the two swaps sees
+    # different build times and reads again (load_rankings)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     tmp_rankings = CACHE_DIR / f"rankings.{os.getpid()}.tmp.npz"
     tmp_studies = CACHE_DIR / f"studies.{os.getpid()}.tmp.json"
-    np.savez_compressed(tmp_rankings, genes=genes, auc=auc, fdr=fdr)
+    np.savez_compressed(tmp_rankings, genes=genes, auc=auc, fdr=fdr, built_at=np.float64(started))
     tmp_studies.write_text(json.dumps({"built_at": started, "failed": failed, "studies": studies}))
     tmp_rankings.replace(RANKINGS_PATH)
     tmp_studies.replace(STUDIES_PATH)
@@ -157,13 +165,18 @@ def cache_is_stale(max_age: float = MAX_AGE_SECONDS) -> bool:
 
 
 def load_rankings() -> Optional[Rankings]:
-    """The cached rankings, or None while the first download has not finished."""
+    """The cached rankings, or None while the first download has not finished or a refresh is mid-swap."""
     if not (RANKINGS_PATH.exists() and STUDIES_PATH.exists()):
         return None
-    meta = json.loads(STUDIES_PATH.read_text())
-    with np.load(RANKINGS_PATH) as data:
-        return Rankings(genes=data["genes"], studies=meta["studies"], auc=data["auc"], fdr=data["fdr"],
-                        built_at=float(meta.get("built_at") or 0))
+    for _ in range(3):
+        meta = json.loads(STUDIES_PATH.read_text())
+        with np.load(RANKINGS_PATH) as data:
+            if "built_at" in data and float(data["built_at"]) != float(meta.get("built_at") or 0):
+                time.sleep(0.5)  # a refresh is between its two swaps
+                continue
+            return Rankings(genes=data["genes"], studies=meta["studies"], auc=data["auc"], fdr=data["fdr"],
+                            built_at=float(meta.get("built_at") or 0))
+    return None
 
 
 MIN_SIGNATURE_GENES = 5

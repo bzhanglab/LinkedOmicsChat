@@ -1681,8 +1681,12 @@ def rank_study_response_gene_sets(study_id: str, top_n: int = 20) -> dict[str, A
 
 
 _SIGNATURE_MAX_GENES = 500
-# Some studies list drug classes instead of drugs ("taxane,platinum")
-_CHEMOTHERAPY_CLASS_WORDS = {"taxane", "platinum", "anthracycline"}
+# Names the studies use that the treatment tree lacks: drug classes instead of drugs ("taxane,platinum"),
+# and targeted drugs the tree omits or names differently ("Akt Inhibitor MK2206" for "MK-2206")
+_STUDY_NAMES_OF_CLASS = {
+    "Chemotherapy": {"taxane", "platinum", "anthracycline"},
+    "Targeted Therapy": {"trastuzumab", "mk-2206", "trebananib"},
+}
 _SIGNATURE_METHOD = (
     "In each study, the signature's genes are compared with all other measured genes by how well each "
     "separates responders from non-responders (AUROC). The score runs from -1 (the signature's genes rank "
@@ -1696,9 +1700,9 @@ _SIGNATURE_METHOD = (
 
 def _signature_treatment_classes() -> dict[str, set[str]]:
     checkpoint = {d.lower() for d in expand_treatment_category("Immune Checkpoint Inhibitor") or []}
-    chemotherapy = {d.lower() for d in expand_treatment_category("Chemotherapy") or []} | _CHEMOTHERAPY_CLASS_WORDS
+    chemotherapy = {d.lower() for d in expand_treatment_category("Chemotherapy") or []} | _STUDY_NAMES_OF_CLASS["Chemotherapy"]
     # The treatment tree files checkpoint inhibitors under targeted therapy too
-    targeted = {d.lower() for d in expand_treatment_category("Targeted Therapy") or []} - checkpoint
+    targeted = ({d.lower() for d in expand_treatment_category("Targeted Therapy") or []} - checkpoint) | _STUDY_NAMES_OF_CLASS["Targeted Therapy"]
     return {"Immune checkpoint inhibitors": checkpoint, "Chemotherapy": chemotherapy, "Other targeted therapy": targeted}
 
 
@@ -1761,6 +1765,7 @@ def match_signature_to_treatment_response(
     if treatment:
         category = normalize_treatment_category(treatment)
         treatments = (expand_treatment_category(category) if category else None) or [treatment]
+        treatments = [*treatments, *_STUDY_NAMES_OF_CLASS.get(category, ())]
     result = signature_matching.match_signature(genes, rankings, cancers=cancers, treatments=treatments)
     if not result["studies_tested"]:
         return {"status": "unavailable",
