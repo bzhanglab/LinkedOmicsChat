@@ -66,6 +66,10 @@ export function RepeatDialog({
         setError(null)
         try {
             const result = await chatAPI.checkGeneList(text)
+            if (result.lookup_failed && result.unrecognized.length) {
+                setError(`The gene name service did not respond, so ${result.unrecognized.slice(0, 3).join(", ")} could not be checked. Try again in a moment, or use gene symbols.`)
+                return
+            }
             if (!result.genes.length) {
                 setError("None of those are recognized gene symbols, Ensembl IDs, or UniProt accessions.")
                 return

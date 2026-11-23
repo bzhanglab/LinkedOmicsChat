@@ -19,16 +19,20 @@ logger = logging.getLogger(__name__)
 
 MAX_GENES = 2000
 MAX_ENTRIES = 20_000
+# Only the first 2,000 genes are kept, so entries far past that are not looked up (at most 4 MyGene requests)
+MAX_CHECKED = 2 * MAX_GENES
 MAX_TEXT_CHARS = 5_000_000
 
 _ENSEMBL_RE = re.compile(r"^ENSG\d+(\.\d+)?$", re.IGNORECASE)
 _UNIPROT_RE = re.compile(r"^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-_/@]*$")
-# Column headers that name a gene column, compared lowercase without spaces, dots, or underscores
-_GENE_HEADERS = {
-    "gene", "genes", "symbol", "genesymbol", "genename", "hgnc", "hgncsymbol", "name",
-    "ensembl", "ensemblid", "ensemblgene", "ensemblgeneid", "geneid", "uniprot", "uniprotid", "protein", "id",
-}
+# Column headers that name a gene column, compared lowercase without spaces, dots, or underscores, in order
+# of preference: a GEO2R table has both "ID" (probe IDs) and "Gene.symbol", and is read by its symbols
+_GENE_HEADERS = (
+    {"gene", "genes", "symbol", "genesymbol", "genename", "hgnc", "hgncsymbol"},
+    {"ensembl", "ensemblid", "ensemblgene", "ensemblgeneid", "uniprot", "uniprotid", "protein"},
+    {"geneid", "name", "id"},
+)
 _MYGENE_URL = "https://mygene.info/v3/query"
 _MYGENE_BATCH = 1000
 
@@ -46,7 +50,12 @@ def _is_number(cell: str) -> bool:
 
 
 def _gene_header_index(row: List[str]) -> Optional[int]:
-    return next((i for i, cell in enumerate(row) if re.sub(r"[\s._]+", "", cell.lower()) in _GENE_HEADERS), None)
+    cells = [re.sub(r"[\s._]+", "", cell.lower()) for cell in row]
+    for headers in _GENE_HEADERS:
+        index = next((i for i, cell in enumerate(cells) if cell in headers), None)
+        if index is not None:
+            return index
+    return None
 
 
 def _read_entries(text: str) -> tuple[List[str], Optional[str]]:
@@ -124,12 +133,13 @@ def parse_gene_list(text: str, name: Optional[str] = None) -> Dict[str, Any]:
     if len(tokens) > MAX_ENTRIES:
         raise ValueError(f"The list has {len(tokens):,} entries; the limit is {MAX_ENTRIES:,}.")
 
-    to_look_up = [token for token in tokens if token.upper() not in _VALID_GENES]
+    checked, unchecked = tokens[:MAX_CHECKED], len(tokens[MAX_CHECKED:])
+    to_look_up = [token for token in checked if token.upper() not in _VALID_GENES]
     lookups = _query_mygene(to_look_up) if to_look_up else {}
 
     genes: List[str] = []
     converted, renamed, ambiguous, unrecognized = [], [], [], []
-    for token in tokens:
+    for token in checked:
         if token.upper() in _VALID_GENES:
             symbol = token.upper()
         else:
@@ -147,7 +157,7 @@ def parse_gene_list(text: str, name: Optional[str] = None) -> Dict[str, Any]:
             genes.append(symbol)
 
     return {
-        "name": (name or "").strip() or "Pasted list",
+        "name": (name or "").strip()[:200] or "Pasted list",  # the chat request takes names up to 200 characters
         "column": header,
         "genes": genes[:MAX_GENES],
         "entries": len(tokens),
@@ -155,6 +165,6 @@ def parse_gene_list(text: str, name: Optional[str] = None) -> Dict[str, Any]:
         "renamed": renamed,
         "ambiguous": ambiguous,
         "unrecognized": unrecognized,
-        "truncated": max(0, len(genes) - MAX_GENES),
+        "truncated": max(0, len(genes) - MAX_GENES) + unchecked,
         "lookup_failed": lookups is None,
     }

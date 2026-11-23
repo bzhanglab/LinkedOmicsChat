@@ -3206,7 +3206,8 @@ Classify this query. Return JSON only."""
                     compact_data[gene] = entry
                     continue
                 compact = {k: profile[k] for k in _TARGET_SUMMARY_FIELDS if k in profile}
-                drugs = [d.strip() for d in str(profile.get("drugs") or "").split(";") if d.strip()]
+                # Targets writes "NA" for a gene without drugs
+                drugs = [d.strip() for d in str(profile.get("drugs") or "").split(";") if d.strip() not in ("", "NA")]
                 tiers = [t.strip() for t in str(profile.get("drug_tiers") or "").split(";")]
                 if drugs:
                     compact["drug_count"] = len(drugs)

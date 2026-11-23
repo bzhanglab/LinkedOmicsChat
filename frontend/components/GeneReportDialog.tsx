@@ -51,6 +51,8 @@ export function GeneReportDialog({
                 setError("Enter one gene; a report covers a single gene.")
             } else if (result.ambiguous.length) {
                 setError(`${result.ambiguous[0].name} could be ${result.ambiguous[0].matches.join(" or ")}. Enter one of those.`)
+            } else if (result.lookup_failed) {
+                setError("The gene name service did not respond, so IDs and old names could not be checked. Try again in a moment, or enter the gene symbol.")
             } else {
                 setError(`${text} is not a recognized gene symbol, Ensembl ID, or UniProt accession.`)
             }
