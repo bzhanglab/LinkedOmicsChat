@@ -203,10 +203,12 @@ export function buildMethodsText(messages: ChatMessage[], appUrl: string): strin
                 if (!cited.includes(source)) cited.push(source)
             }
             const numbers = sentence.sources.map((source) => cited.indexOf(source) + 1)
-            sentences.push(`${sentence.text}${numbers.length ? ` [${numbers.join(", ")}]` : ""}.`)
+            const text = `${sentence.text}${numbers.length ? ` [${numbers.join(", ")}]` : ""}.`
+            if (!sentences.includes(text)) sentences.push(text)
         }
         if (described && msg.literatureCheck) {
-            sentences.push(`${literatureMethods(msg.literatureCheck).text}.`)
+            const text = `${literatureMethods(msg.literatureCheck).text}.`
+            if (!sentences.includes(text)) sentences.push(text)
         }
         if (described && msg.timestamp) dates.push(msg.timestamp)
     }

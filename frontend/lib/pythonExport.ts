@@ -3,6 +3,9 @@ import type { ChatMessage, ToolCallRecord } from "./api"
 /** The current tools, keyed by tool ID, as returned by GET /api/v1/tools/. */
 export type CurrentTools = Record<string, { inputSchema?: { properties?: Record<string, unknown>; required?: string[] } }>
 
+// The tool API's hourly limit for callers without a login (TOOL_GUEST_RATE_LIMIT_PER_HOUR in the backend)
+const GUEST_RUNS_PER_HOUR = 30
+
 /** Why a call from the chat can't be repeated today, or null when it can. */
 function whyNotRepeatable(call: ToolCallRecord, currentTools?: CurrentTools): string | null {
     if (call.status === "error" || call.status === "missing") {
@@ -55,6 +58,9 @@ export function buildPythonScript(messages: ChatMessage[], toolApiUrl: string, e
     const variables: string[] = []
     let question = ""
     let questionIndex = 0
+    // A later answer often repeats an earlier call exactly (a literature check runs the same analyses
+    // as an investigation), and each run counts toward the API's hourly limit
+    const variableOf = new Map<string, string>()
 
     for (const msg of messages) {
         if (msg.role === "user") {
@@ -65,12 +71,16 @@ export function buildPythonScript(messages: ChatMessage[], toolApiUrl: string, e
 
         questionIndex += 1
         body.push("", questionComment(question, questionIndex))
-        // An answer can repeat a call exactly (e.g. an ID converted up front, then again by the model)
         const seenInAnswer = new Set<string>()
         for (const call of msg.toolCalls) {
             const callKey = JSON.stringify([call.tool_id, call.arguments])
             if (seenInAnswer.has(callKey)) continue
             seenInAnswer.add(callKey)
+            const earlier = variableOf.get(callKey)
+            if (earlier) {
+                body.push(`# Same call as ${earlier} above`)
+                continue
+            }
             const reason = whyNotRepeatable(call, currentTools)
             if (reason) {
                 body.push(`# Not repeated: ${reason}`)
@@ -80,6 +90,7 @@ export function buildPythonScript(messages: ChatMessage[], toolApiUrl: string, e
             variableCounts[toolName] = (variableCounts[toolName] ?? 0) + 1
             const variable = variableCounts[toolName] === 1 ? toolName : `${toolName}_${variableCounts[toolName]}`
             variables.push(variable)
+            variableOf.set(callKey, variable)
 
             const args = [JSON.stringify(call.tool_id), ...Object.entries(call.arguments ?? {}).map(([k, v]) => `${k}=${toPython(v)}`)]
             const oneLine = `${variable} = run(${args.join(", ")})`
@@ -88,6 +99,9 @@ export function buildPythonScript(messages: ChatMessage[], toolApiUrl: string, e
     }
 
     const analyses = variables.length === 1 ? "1 analysis" : `${variables.length} analyses`
+    const overLimit = variables.length > GUEST_RUNS_PER_HOUR
+        ? `\n# This script runs ${analyses}, more than the hourly limit: it stops with HTTP error 429 after\n# ${GUEST_RUNS_PER_HOUR}, and the rest can be run an hour later.`
+        : ""
     const footer = variables.length
         ? `\nprint("Finished ${analyses}. Each result is in the variable named after its tool:")\nprint(${JSON.stringify(variables.join(", "))})`
         : "\n# This chat ran no analyses that can be repeated."
@@ -95,7 +109,7 @@ export function buildPythonScript(messages: ChatMessage[], toolApiUrl: string, e
     return `# Re-runs the analyses from a LinkedOmicsChat chat, exported ${exportDate}.
 # Each run() call repeats one tool call from the chat with the same inputs, through the
 # LinkedOmicsChat tool API. The data may have been updated since, so results can differ.
-# The API accepts a limited number of tool runs per hour from one address.
+# The API runs up to ${GUEST_RUNS_PER_HOUR} tools an hour from one address.${overLimit}
 #
 # Needs the requests package (pip install requests). Run it with python -i to explore
 # the results afterwards, or paste it into a notebook.
