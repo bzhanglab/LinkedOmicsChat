@@ -41,7 +41,7 @@ CANCER_TERMS: Dict[str, Tuple[str, ...]] = {
 }
 # The organ a paper must mention for a claim that names only the histology ("adenocarcinoma") to count
 _ORGANS = {"BRCA": "breast", "CCRCC": "renal|kidney", "COAD": "colon|colorectal", "GBM": "glioblastoma|glioma",
-           "HNSCC": "head and neck|oral", "LSCC": "lung", "LUAD": "lung", "OV": "ovar", "PDAC": "pancrea",
+           "HNSCC": "head and neck|oral|laryn|pharyn|tongue", "LSCC": "lung", "LUAD": "lung", "OV": "ovar", "PDAC": "pancrea",
            "UCEC": "endometri|uter"}
 
 DIRECTIONS = ("higher_in_tumor", "lower_in_tumor", "no_difference", "higher_level_poorer_survival",
@@ -92,6 +92,12 @@ def claim_cancer(cancer_text: str, abstract: str, requested: str) -> Optional[st
     text = re.sub(r"\brcc\b", "renal cell carcinoma", text)
     if re.search(r"\bmost\b|pan-?cancer|tumou?r types|cancer types", text):
         return None  # a statement about many cancers, even if the list names this one
+    # Other cancers of a covered organ: kidney cancers other than clear cell, cervical cancer and uterine
+    # sarcomas, pancreatic neuroendocrine tumors, nasopharyngeal carcinoma
+    if re.search(r"papillary renal|chromophobe|wilms|nephroblastoma|cervi|sarcoma|neuroendocrine|\bpnets?\b|islet|nasopharyn", text):
+        return None
+    if re.search(r"\b(?:oral|tongue|laryn\w*|oropharyn\w*|hypopharyn\w*|oscc)\b", text):
+        return "HNSCC"  # head and neck cancers named by their site
     code = investigation._mentioned_cancer(text)
     if code:
         return code
@@ -99,6 +105,8 @@ def claim_cancer(cancer_text: str, abstract: str, requested: str) -> Optional[st
         return None
     if requested in ("LUAD", "LSCC"):
         return "LUAD" if "adeno" in text else "LSCC" if "squamous" in text else None
+    if requested == "HNSCC" and text.strip() in ("squamous cell carcinoma", "scc"):
+        return requested
     return requested if re.fullmatch(r"(the )?(cancer|tumou?rs?|carcinoma|adenocarcinoma|patients)?", text.strip()) else None
 
 

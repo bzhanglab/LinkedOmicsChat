@@ -5,8 +5,9 @@ Extracts claims again from saved abstracts with the current prompt and verificat
 hand-reviewed labels: findings that must be found, and misreadings that must never appear (a difference
 between tumor regions read as tumor vs normal, SPP1 on macrophages, Ki-67 predicted from imaging, a
 pan-cancer statement mapped to one cancer). It also compares the claims with the saved data and checks their
-verdicts, including planted wrong claims that must come out "opposite". It fails if any forbidden claim
-appears, too few expected ones are found, or a verdict is wrong. Run it before changing the prompts or the
+verdicts, including planted wrong claims that must come out "opposite", and maps cancer names as papers
+write them. It fails if any forbidden claim appears, too few expected ones are found, or a verdict or
+mapping is wrong. Run it before changing the prompts or the
 comparison in services/literature_check.py.
 
 The abstracts (6 gene-and-cancer searches, about 110 abstracts) and each pair's data analyses are saved in
@@ -80,6 +81,18 @@ EXPECTED_VERDICTS = {
     ("33626488", SV, POOR, "LUAD"): "supported", ("38030468", SV, POOR, "CCRCC"): "supported",
     ("39021279", SV, BETTER, "LSCC"): "cant_test",   # lung squamous, in a lung adenocarcinoma check
 }
+# Cancer names as papers write them: (name, words from the abstract, cancer checked, covered cancer or None)
+MAPPING = [
+    ("papillary renal cell carcinoma", "kidney renal", "CCRCC", None), ("chromophobe renal cell carcinoma", "renal", "CCRCC", None),
+    ("Wilms tumor", "kidney", "CCRCC", None), ("uterine cervical cancer", "uterine cervix", "UCEC", None),
+    ("uterine leiomyosarcoma", "uterine", "UCEC", None), ("pancreatic neuroendocrine tumors", "pancreatic", "PDAC", None),
+    ("nasopharyngeal carcinoma", "nasopharynx", "HNSCC", None), ("non-small cell lung cancer", "lung", "LUAD", None),
+    ("most cancers including breast cancer", "breast", "BRCA", None),
+    ("oral squamous cell carcinoma", "oral", "HNSCC", "HNSCC"), ("OSCC", "oral cavity", "HNSCC", "HNSCC"),
+    ("laryngeal squamous cell carcinoma", "larynx", "HNSCC", "HNSCC"), ("squamous cell carcinoma", "head and neck", "HNSCC", "HNSCC"),
+    ("pulmonary adenocarcinoma", "lung", "LUAD", "LUAD"), ("lung squamous cell carcinoma", "lung", "LUAD", "LSCC"),
+    ("renal clear cell carcinoma", "renal", "CCRCC", "CCRCC"), ("clear cell RCC", "renal", "CCRCC", "CCRCC"),
+]
 # Claims nobody made, to check that wrong directions come out "opposite"
 PLANTED = [
     ("SPP1", "LUAD", TN, "lower_in_tumor", "opposite"),
@@ -195,7 +208,12 @@ async def _check() -> bool:
     print(f"Planted claims: {len(PLANTED) - len(planted_wrong)}/{len(PLANTED)} right")
     for item in planted_wrong:
         print(f"   WRONG {item[:4]}: {item[4]}, should be {item[5]}")
-    passed = not forbidden and recall >= MIN_RECALL and not wrong_verdicts and not planted_wrong
+    wrong_mapping = [(name, want, got) for name, abstract, cancer, want in MAPPING
+                     if (got := lc.claim_cancer(name, abstract, cancer)) != want]
+    print(f"Cancer names mapped: {len(MAPPING) - len(wrong_mapping)}/{len(MAPPING)} right")
+    for name, want, got in wrong_mapping:
+        print(f"   WRONG {name!r}: {got}, should be {want}")
+    passed = not forbidden and recall >= MIN_RECALL and not wrong_verdicts and not planted_wrong and not wrong_mapping
     print("PASS" if passed else "FAIL")
     return passed
 
