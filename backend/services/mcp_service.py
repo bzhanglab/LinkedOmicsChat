@@ -6,14 +6,16 @@ chat agent sees them (compacted), because raw results can run to megabytes.
 
 The PubMed tools are left out: outside assistants have their own literature search, and PubMed
 calls from this server count against NCBI's per-address limit. Access is open and limited per
-client address. Calls to each tool run a few at a time across all clients, so outside use cannot
-overload the lab's services or slow the chat. The usage log keeps a salted hash of the address,
-never the address.
+client address: an hourly number of calls, a few running at once, and short gene lists for the tools
+that look up one gene at a time. At most a handful of calls run at once across all clients, and TCGA
+calls share the chat's TCGA limit (MCPAggregator), so outside use cannot overload the lab's services.
+The usage log keeps a salted hash of the address, never the address.
 """
 import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from collections import defaultdict, deque
 from typing import Any, Deque, Dict, Optional
@@ -29,9 +31,17 @@ from models.database import McpToolCall
 logger = logging.getLogger(__name__)
 
 EXCLUDED_SERVERS = {"literature"}
-# The TCGA service fails (HTTP 500, dropped connections) with more than a couple of these at once
-_CONCURRENCY = {"analyze_tcga_survival_associations": 2, "analyze_tcga_cis_associations": 2}
-_DEFAULT_CONCURRENCY = 6
+# Each call is its own tool process (about 75 MB), so only a few run at once: per client, and in all
+_PER_CLIENT_RUNNING = 3
+_RUNNING = 8
+_WAIT_SECONDS = 60  # how long a call waits for one of the _RUNNING slots before the client is told to retry
+# The batch tools look up one gene at a time; the chat sends them at most 50 (_GENE_LIST_PER_GENE_LIMIT)
+_BATCH_TOOLS = {"batch_compare_cptac_tumor_normal_expression", "batch_analyze_cptac_gene_survival_associations",
+                "batch_get_drug_target_profiles", "batch_search_gene_response_trials",
+                "batch_analyze_cptac_cis_associations"}
+MAX_BATCH_GENES = 50
+# Error text from the TCGA service names its direct address, which would let a client skip these limits
+_INTERNAL_ADDRESS_RE = re.compile(r"(?:https?://)?[\w.-]*zhang-lab\.org(?::\d+)?[^\s'\",)]*|host='[^']*'|port=\d+")
 _WINDOW_SECONDS = 3600.0
 CONNECT_PAGE = "https://chat.linkedomics.org/docs#mcp"
 
@@ -66,12 +76,14 @@ class McpService:
         self.aggregator = aggregator
         self.server = Server("linkedomics", instructions=INSTRUCTIONS, website_url="https://chat.linkedomics.org")
         self._calls: Dict[str, Deque[float]] = defaultdict(deque)
-        self._running: Dict[str, asyncio.Semaphore] = {}
+        self._running_by_client: Dict[str, int] = {}
+        self._slots = asyncio.Semaphore(_RUNNING)
         self.server.list_tools()(self._list_tools)
         # No schema check here: the aggregator first wraps a single value sent for a list argument,
         # then the tool server checks the arguments and reports what is wrong
         self.server.call_tool(validate_input=False)(self._call_tool)
-        # Stateless: every request stands alone, so it works behind any number of backend workers
+        # Stateless: every request stands alone. The limits are counted in this process, so more backend
+        # workers would multiply them
         self.manager = StreamableHTTPSessionManager(app=self.server, stateless=True)
 
     def _tool_ids(self) -> Dict[str, str]:
@@ -117,6 +129,13 @@ class McpService:
         blocked = {c.strip() for c in settings.MCP_BLOCKED_CLIENTS.split(",") if c.strip()}
         if ip in blocked or client in blocked:
             return _error("This address is blocked from the LinkedOmics MCP service.")
+        proteins = (arguments or {}).get("proteins")
+        if name in _BATCH_TOOLS and isinstance(proteins, list) and len(proteins) > MAX_BATCH_GENES:
+            return _error(f"{name} takes at most {MAX_BATCH_GENES} genes in one call; this call has {len(proteins)}. "
+                          "Split the list into several calls.")
+        if self._running_by_client.get(client, 0) >= _PER_CLIENT_RUNNING:
+            return _error(f"This address already has {_PER_CLIENT_RUNNING} tool calls running; "
+                          "wait for one to finish, then try again.")
         message = self._over_limit(client)
         if message:
             return _error(message)
@@ -125,16 +144,29 @@ class McpService:
 
         started = time.perf_counter()
         ok = False
+        self._running_by_client[client] = self._running_by_client.get(client, 0) + 1
         try:
-            async with self._running.setdefault(name, asyncio.Semaphore(_CONCURRENCY.get(name, _DEFAULT_CONCURRENCY))):
+            try:
+                # Not wait_for: on Python 3.11 it can time out after the slot was taken, losing the slot
+                async with asyncio.timeout(_WAIT_SECONDS):
+                    await self._slots.acquire()
+            except TimeoutError:
+                return _error("The service is busy; try again in a minute.")
+            try:
                 raw = await self.aggregator.call_tool(tool_id, arguments or {})
+            finally:
+                self._slots.release()
             text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
             ok = True
-            return types.CallToolResult(content=[types.TextContent(type="text", text=_compact_tool_message(tool_id, text))])
+            text = _INTERNAL_ADDRESS_RE.sub("[service]", _compact_tool_message(tool_id, text))
+            return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
         except Exception as exc:
             logger.warning("[MCP service] %s failed: %s", name, exc)
-            return _error(f"The tool failed: {exc}")
+            return _error(f"The tool failed: {_INTERNAL_ADDRESS_RE.sub('[service]', str(exc))}")
         finally:
+            self._running_by_client[client] -= 1
+            if not self._running_by_client[client]:
+                del self._running_by_client[client]
             await self._log(client, name, ok, int((time.perf_counter() - started) * 1000))
 
     async def _log(self, client: str, tool: str, ok: bool, duration_ms: int) -> None:

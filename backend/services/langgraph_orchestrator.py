@@ -1218,7 +1218,6 @@ def _parse_gene_report_request(query: str) -> Optional[str]:
     return gene.upper() if gene and gene.upper() in _VALID_GENES else None
 
 
-_TCGA_TOOLS = ("linkedomics::analyze_tcga_survival_associations", "linkedomics::analyze_tcga_cis_associations")
 
 
 def _gene_report_calls(gene: str) -> List[tuple[str, Dict[str, Any]]]:
@@ -4967,13 +4966,11 @@ DIRECT RESPONSE RULES:
         """
         available_tools = self.mcp_aggregator.list_tools()
         calls = [(tool_id, args) for tool_id, args in calls if tool_id in available_tools]
+        # TCGA calls also wait for one of the aggregator's shared TCGA slots
         limit = asyncio.Semaphore(max_parallel)
-        # The TCGA service fails (HTTP 500, closed connections) with more than a couple of these
-        # cross-cohort queries at once, so they get their own lower limit
-        tool_limits = {tool_id: asyncio.Semaphore(2) for tool_id in _TCGA_TOOLS}
 
         async def _run(tool_id: str, args: Dict[str, Any]) -> tuple[str, Dict[str, Any], Any, int]:
-            async with tool_limits.get(tool_id, limit):
+            async with limit:
                 tool_started = time.perf_counter()
                 try:
                     raw = await self.mcp_aggregator.call_tool(tool_id, args)

@@ -181,7 +181,8 @@ class Settings(BaseSettings):
 
     # Open MCP service (/api/v1/mcp): the tools for outside AI assistants, limited per client address.
     # MCP_BLOCKED_CLIENTS takes comma-separated addresses, or client IDs as the usage log records them.
-    MCP_SERVICE_ENABLED: bool = True
+    # Off by default, so opening it is a deliberate step: set MCP_SERVICE_ENABLED=true in the .env
+    MCP_SERVICE_ENABLED: bool = False
     MCP_RATE_LIMIT_PER_HOUR: int = 100
     MCP_BLOCKED_CLIENTS: str = ""
     

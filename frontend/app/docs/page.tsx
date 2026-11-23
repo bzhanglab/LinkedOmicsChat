@@ -502,8 +502,9 @@ export default function DocsPage() {
                     results with their sources, and checking its answer is up to it.
                 </P>
                 <P>
-                    Each address can make 100 tool calls an hour, and calls to the slowest services run a few at a
-                    time, so heavy use waits its turn; for more, use the Feedback link. The service records each
+                    Each address can make 100 tool calls an hour, 3 at a time, and the batch tools take up to 50 genes
+                    per call. Calls to the slowest services run a few at a time, so heavy use waits its turn; for more,
+                    use the Feedback link. The service records each
                     call&rsquo;s tool, time, and duration with a coded ID for the address, not the address itself or
                     what was asked. Please cite LinkedOmicsChat and the resources each result names (About › Cite).
                 </P>
