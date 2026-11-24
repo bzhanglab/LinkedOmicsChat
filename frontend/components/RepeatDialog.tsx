@@ -20,7 +20,10 @@ const MAX_GENES = 10
 
 function stepLabel(call: ToolCallRecord): string {
     const tool = call.tool_id.split("::").pop() || call.tool_id
-    return TOOL_DISPLAY[tool]?.label ?? tool
+    const label = TOOL_DISPLAY[tool]?.label ?? tool
+    // Labels repeat across datasets ("Survival association" for CPTAC and TCGA); the tool name says which
+    const dataset = tool.includes("cptac") ? "CPTAC" : tool.includes("tcga") ? "TCGA" : ""
+    return dataset ? `${dataset} ${label.charAt(0).toLowerCase()}${label.slice(1)}` : label
 }
 
 /**
