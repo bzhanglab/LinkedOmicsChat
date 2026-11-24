@@ -303,11 +303,17 @@ const AssistantPlainText = memo(function AssistantPlainText({ content }: { conte
 // that mention partner genes (e.g. "## Immune function - HACD4").
 const TOOL_SECTION_RE = /##\s+(?:Cancer expression|Overall survival|Survival association|Cis.correlations?|Trans.correlations?|TCGA survival|Clinical trial|FunMap neighborhood)\s*[-—]\s*([A-Z][A-Z0-9]{1,9})\b/gi
 
+// A repeat answer's combined table has a row per gene; its detail sections cover only the first few genes
+const REPEAT_TABLE_RE = /## Repeated analyses:[^\n]*\n+\|[^\n]*\n\|[-|]+\n((?:\|[^\n]*(?:\n|$))+)/
+
 function extractGeneNames(markdown: string): string[] {
     if (!markdown) return []
+    const tableGenes = (markdown.match(REPEAT_TABLE_RE)?.[1] ?? "").split("\n")
+        .map(row => row.split("|")[1]?.trim() ?? "")
+        .filter(gene => /^[A-Z][A-Z0-9-]*$/.test(gene))
     const matches = Array.from(markdown.matchAll(TOOL_SECTION_RE))
     const genes = matches.map(m => m[1]).filter(Boolean)
-    return [...new Set(genes)] // unique
+    return [...new Set([...tableGenes, ...genes])] // unique
 }
 
 // Gene Badge Component
