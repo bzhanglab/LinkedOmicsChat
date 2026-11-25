@@ -249,6 +249,8 @@ async def chat_query(
             user_id=user_id,
             session_id=request.session_id,
             client_ip=client_ip,
+            gene_list=request.gene_list.model_dump() if request.gene_list else None,
+            repeat=request.repeat.model_dump() if request.repeat else None,
         )
         
         if not result.get("success"):

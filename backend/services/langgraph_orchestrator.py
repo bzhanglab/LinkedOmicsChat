@@ -5109,66 +5109,23 @@ DIRECT RESPONSE RULES:
         user_id: str,
         session_id: Optional[str] = None,
         client_ip: Optional[str] = None,
+        gene_list: Optional[Dict[str, Any]] = None,
+        repeat: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Process a user query using the LangGraph agent.
+        Process a user query and return the whole response at once.
 
-        Matches the MCPOrchestrator.process_query return schema.
+        Runs the streaming path and returns its final event, so gene reports, repeats, investigations,
+        literature checks and gene lists work here too. Matches the MCPOrchestrator.process_query return schema.
         """
-        try:
-            logger.info(f"[LangGraph] Processing query: {query}")
-
-            session, effective_query, active_gene, initial_state, query_plan, graph = await self._prepare_execution_context(
-                query,
-                user_id,
-                session_id,
-                client_ip,
-                log_prefix="[LangGraph]",
-            )
-
-            # Planner requested clarification — no graph execution needed
-            if initial_state is None:
-                formatted_response = self._build_clarification_response(query, session, query_plan)
-                turn_id = await self._save_query(session, query, formatted_response)
-                return {**formatted_response, "session_id": session["id"], "turn_id": turn_id}
-
-            if not graph:
-                return {
-                    "success": False,
-                    "message": "LangGraph not available (no LLM configured).",
-                    "query": query,
-                    "session_id": session["id"],
-                }
-
-            # Run the LangGraph agent
-            logger.info("[LangGraph] Starting agent graph execution...")
-            final_state = await graph.ainvoke(initial_state)
-            formatted_response = await self._build_response_from_final_state(
-                query=query,
-                effective_query=effective_query,
-                session=session,
-                active_gene=active_gene,
-                final_state=final_state,
-                log_prefix="[LangGraph]",
-                include_stream_metadata=True,
-            )
-
-            # Persist to DB (or memory in standalone mode)
-            turn_id = await self._save_query(session, query, formatted_response)
-
-            return {
-                **formatted_response,
-                "session_id": session["id"],
-                "turn_id": turn_id,
-            }
-
-        except Exception as e:
-            logger.error(f"[LangGraph] Error processing query: {e}", exc_info=True)
-            return {
-                "success": False,
-                "message": f"Error processing query: {str(e)}",
-                "query": query,
-            }
+        final: Dict[str, Any] = {"success": False, "message": "No output generated.", "query": query}
+        async for event in self.process_query_stream(
+            query, user_id, session_id, client_ip=client_ip, gene_list=gene_list, repeat=repeat, typewriter=False,
+        ):
+            payload = json.loads(event[len("data: "):])
+            if payload.get("type") == "final":
+                final = payload["content"]
+        return final
 
     async def _stream_formatted_response(
         self,
@@ -5180,8 +5137,12 @@ DIRECT RESPONSE RULES:
         final_state: AgentState,
         log_prefix: str,
         expand_details: bool = False,
+        typewriter: bool = True,
     ) -> AsyncGenerator[str, None]:
-        """Format the final state, stream its message and summary, save the turn, and send the final event."""
+        """Format the final state, stream its message and summary, save the turn, and send the final event.
+
+        typewriter=False drops the pause between text chunks, for callers that only want the final event.
+        """
         yield f"data: {json.dumps({'type': 'status', 'content': 'Formatting response...'})}\n\n"
         formatted_response = await self._build_response_from_final_state(
             query=query,
@@ -5207,7 +5168,7 @@ DIRECT RESPONSE RULES:
             rich_chunks = _iter_stream_chunks(rich_text)
             for idx, text_chunk in enumerate(rich_chunks):
                 yield f"data: {json.dumps({'type': 'text_delta', 'content': text_chunk})}\n\n"
-                if idx < len(rich_chunks) - 1:
+                if typewriter and idx < len(rich_chunks) - 1:
                     await asyncio.sleep(0.030)
 
         # Stream the summary separately so it populates the summary box
@@ -5218,7 +5179,7 @@ DIRECT RESPONSE RULES:
             summary_chunks = _iter_stream_chunks(display_summary)
             for idx, chunk in enumerate(summary_chunks):
                 yield f"data: {json.dumps({'type': 'summary_delta', 'content': chunk})}\n\n"
-                if idx < len(summary_chunks) - 1:
+                if typewriter and idx < len(summary_chunks) - 1:
                     await asyncio.sleep(0.030)
 
         turn_id = await self._save_query(session, query, formatted_response)
@@ -5239,6 +5200,7 @@ DIRECT RESPONSE RULES:
         client_ip: Optional[str] = None,
         gene_list: Optional[Dict[str, Any]] = None,
         repeat: Optional[Dict[str, Any]] = None,
+        typewriter: bool = True,
     ) -> AsyncGenerator[str, None]:
         """
         Process a query and yield execution status chunks for Server-Sent Events (SSE).
@@ -5287,6 +5249,7 @@ DIRECT RESPONSE RULES:
                     final_state=final_state,
                     log_prefix="[Repeat]",
                     expand_details=True,
+                    typewriter=typewriter,
                 ):
                     yield chunk
                 return
@@ -5307,6 +5270,7 @@ DIRECT RESPONSE RULES:
                     final_state=final_state,
                     log_prefix="[Gene report]",
                     expand_details=True,
+                    typewriter=typewriter,
                 ):
                     yield chunk
                 return
@@ -5338,6 +5302,7 @@ DIRECT RESPONSE RULES:
                     final_state=final_state,
                     log_prefix="[Investigation]",
                     expand_details=True,  # the report itself is in the message, so it is shown open
+                    typewriter=typewriter,
                 ):
                     yield chunk
                 return
@@ -5369,6 +5334,7 @@ DIRECT RESPONSE RULES:
                     final_state=final_state,
                     log_prefix="[Literature check]",
                     expand_details=True,  # the report itself is in the message, so it is shown open
+                    typewriter=typewriter,
                 ):
                     yield chunk
                 return
@@ -5431,7 +5397,7 @@ DIRECT RESPONSE RULES:
                 yield f"data: {json.dumps({'type': 'final', 'content': {'success': False, 'message': 'No output generated.', 'query': query}})}\n\n"
                 return
 
-            # --- POST-PROCESSING (Same as process_query) ---
+            # --- POST-PROCESSING ---
             async for chunk in self._stream_formatted_response(
                 query=query,
                 effective_query=effective_query,
@@ -5439,6 +5405,7 @@ DIRECT RESPONSE RULES:
                 active_gene=active_gene,
                 final_state=final_state,
                 log_prefix="[LangGraph Stream]",
+                typewriter=typewriter,
             ):
                 yield chunk
 

@@ -2569,6 +2569,8 @@ class MCPOrchestrator:
         user_id: str,
         session_id: Optional[str] = None,
         client_ip: Optional[str] = None,
+        gene_list: Optional[Dict[str, Any]] = None,
+        repeat: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Process a user query using MCP tools
@@ -2578,13 +2580,17 @@ class MCPOrchestrator:
             user_id: User identifier
             session_id: Optional session ID for context
             client_ip: Client IP for guest token tracking
+            gene_list: Attached gene list (LangGraph only)
+            repeat: Earlier tool calls to repeat for other genes (LangGraph only)
 
         Returns:
             Response with data from MCP tools
         """
         # Delegate to LangGraph when available
         if self._langgraph_orch:
-            return await self._langgraph_orch.process_query(query, user_id, session_id, client_ip=client_ip)
+            return await self._langgraph_orch.process_query(
+                query, user_id, session_id, client_ip=client_ip, gene_list=gene_list, repeat=repeat
+            )
 
         # ── Legacy single-shot planner (fallback) ───────────────────────────
         try:
