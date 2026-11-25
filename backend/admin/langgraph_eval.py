@@ -201,6 +201,26 @@ def _print_case_report(report: dict[str, Any], *, verbose: bool = False) -> None
             print(f"  preview: {report['message_preview']}")
 
 
+async def _run_case(
+    orchestrator: MCPOrchestrator,
+    case: dict[str, Any],
+    *,
+    user_id: str,
+    session_id: str | None,
+) -> tuple[dict[str, Any], int]:
+    """Ask the case's question the way the app's direct endpoint does, with its gene list or repeat if it has one."""
+    started = time.perf_counter()
+    result = await orchestrator.process_query(
+        query=case["query"],
+        user_id=user_id,
+        session_id=session_id,
+        client_ip=None,
+        gene_list=case.get("gene_list"),
+        repeat=case.get("repeat"),
+    )
+    return result, int((time.perf_counter() - started) * 1000)
+
+
 async def _run_case_with_trace(
     orchestrator: MCPOrchestrator,
     case: dict[str, Any],
@@ -208,54 +228,25 @@ async def _run_case_with_trace(
     user_id: str,
     session_id: str | None,
 ) -> tuple[dict[str, Any], int]:
+    """Run a case like _run_case, also keeping the execution trace of the state its answer was built from."""
     langgraph_orch = getattr(orchestrator, "_langgraph_orch", None)
     if langgraph_orch is None:
         raise RuntimeError("LangGraphOrchestrator is not available for trace capture.")
 
-    started = time.perf_counter()
-    prepared = await langgraph_orch._prepare_execution_context(
-        case["query"],
-        user_id,
-        session_id,
-        None,
-        log_prefix="[LangGraph Eval]",
-    )
-    graph = langgraph_orch._graph
-    if len(prepared) >= 5:
-        # The orchestrator returns the graph built for this request as a sixth value
-        session, effective_query, active_gene, initial_state, query_plan, *built = prepared
-        graph = built[0] if built else graph
-        if initial_state is None:
-            formatted_response = langgraph_orch._build_clarification_response(
-                case["query"], session, query_plan
-            )
-            turn_id = await langgraph_orch._save_query(session, case["query"], formatted_response)
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            return {
-                **formatted_response,
-                "session_id": session["id"],
-                "turn_id": turn_id,
-                "_execution_trace": [],
-            }, elapsed_ms
-    else:
-        session, effective_query, active_gene, initial_state = prepared
-    final_state = await graph.ainvoke(initial_state)
-    formatted_response = await langgraph_orch._build_response_from_final_state(
-        query=case["query"],
-        effective_query=effective_query,
-        session=session,
-        active_gene=active_gene,
-        final_state=final_state,
-        log_prefix="[LangGraph Eval]",
-    )
-    turn_id = await langgraph_orch._save_query(session, case["query"], formatted_response)
-    elapsed_ms = int((time.perf_counter() - started) * 1000)
-    return {
-        **formatted_response,
-        "session_id": session["id"],
-        "turn_id": turn_id,
-        "_execution_trace": list(final_state.get("execution_trace", [])),
-    }, elapsed_ms
+    # The response leaves the trace out, so take it from the final state on its way to the response builder
+    trace: list[dict[str, Any]] = []
+    build_response = langgraph_orch._build_response_from_final_state
+
+    async def build_response_keeping_trace(**kwargs: Any) -> dict[str, Any]:
+        trace[:] = kwargs["final_state"].get("execution_trace", [])
+        return await build_response(**kwargs)
+
+    langgraph_orch._build_response_from_final_state = build_response_keeping_trace
+    try:
+        result, elapsed_ms = await _run_case(orchestrator, case, user_id=user_id, session_id=session_id)
+    finally:
+        del langgraph_orch._build_response_from_final_state  # back to the class's method
+    return {**result, "_execution_trace": trace}, elapsed_ms
 
 
 async def _run_eval(
@@ -285,22 +276,8 @@ async def _run_eval(
                     session_id = f"eval-{session_key}"
                     session_ids[session_key] = session_id
 
-            if verbose:
-                result, elapsed_ms = await _run_case_with_trace(
-                    orchestrator,
-                    case,
-                    user_id="guest",
-                    session_id=session_id,
-                )
-            else:
-                started = time.perf_counter()
-                result = await orchestrator.process_query(
-                    query=case["query"],
-                    user_id="guest",
-                    session_id=session_id,
-                    client_ip=None,
-                )
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
+            run = _run_case_with_trace if verbose else _run_case
+            result, elapsed_ms = await run(orchestrator, case, user_id="guest", session_id=session_id)
             report = _evaluate_case(case, result, elapsed_ms)
             reports.append(report)
             _print_case_report(report, verbose=verbose)
