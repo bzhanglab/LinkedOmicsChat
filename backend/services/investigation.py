@@ -40,10 +40,7 @@ SOURCE_GAPS: Dict[Tuple[str, str], Tuple[set, str]] = {
 }
 _DEPENDENCY_COHORTS = 8  # the CPTAC cancers with cell-line data
 
-# TCGA protein (RPPA) is left out: on 2026-11-19 the TCGA service returned identical RPPA values for
-# unrelated genes (18 of 48 in breast cancer, in 3 groups: ESR1, ERBB2, MET, MTOR and 8 more share one),
-# apparently matching genes to the wrong probe. RNA showed no such collisions.
-_TCGA_LAYERS = {"RNAseq": "RNA", "Methylation": "methylation", "SCNA": "copy number"}
+_TCGA_LAYERS = {"RNAseq": "RNA", "RPPA": "protein (RPPA)", "Methylation": "methylation", "SCNA": "copy number"}
 
 
 def investigation_calls(gene: str, cancer: str, question: str) -> List[Tuple[str, Dict[str, Any]]]:
@@ -63,6 +60,8 @@ def investigation_calls(gene: str, cancer: str, question: str) -> List[Tuple[str
          {"protein": gene, "pairs": ["SCNV vs Protein", "SCNV vs RNA"], "cancers": [cancer]}),
         ("linkedomics::analyze_tcga_cis_associations",
          {"gene": gene, "cohort": tcga, "source_omics": "SCNA", "target_omics": "RNAseq"}),
+        ("linkedomics::analyze_tcga_cis_associations",
+         {"gene": gene, "cohort": tcga, "source_omics": "SCNA", "target_omics": "RPPA"}),
         *survival,
         ("linkedomics::get_drug_target_profile", {"protein": gene}),
         *trials,
@@ -176,15 +175,15 @@ def _tcga_copy_number(result: Optional[Dict[str, Any]], layer: str) -> Dict[str,
 
 
 def _tcga_survival(result: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """One line per TCGA layer; RNA is always listed, as no data when missing."""
+    """One line per TCGA layer; RNA and protein (RPPA) are always listed, as no data when missing."""
     if _is_error(result):
-        return [_failed("survival", "TCGA", "RNA", result)]
+        return [_failed("survival", "TCGA", layer, result) for layer in ("RNA", "protein (RPPA)")]
     by_layer = {_TCGA_LAYERS[r["omics"]]: r for r in result.get("results") or [] if r.get("omics") in _TCGA_LAYERS}
     out = []
     for layer in _TCGA_LAYERS.values():
         row = by_layer.get(layer)
         if row is None:
-            if layer == "RNA":
+            if layer in ("RNA", "protein (RPPA)"):
                 out.append(_line("survival", "TCGA", layer, "no_data", note="No data for this gene"))
             continue
         if row.get("error"):
@@ -290,8 +289,8 @@ def _treatment_response(result: Optional[Dict[str, Any]], cancer: str, studies: 
 # The lines a question's verdict rests on; cell-line dependency and treatment response are context
 RATED_LINES = {"target": ("tumor_vs_normal", "copy_number", "survival"), "prognostic": ("survival",)}
 # Layers measuring the gene's own level count; survival by methylation or copy number is shown, not rated
-_RATED_LAYERS = {"protein", "RNA"}
-_PROTEIN_LAYERS = {"protein"}
+_RATED_LAYERS = {"protein", "RNA", "protein (RPPA)"}
+_PROTEIN_LAYERS = {"protein", "protein (RPPA)"}
 
 
 def rate_line(lines: List[Dict[str, Any]], line: str, question: str) -> Dict[str, Any]:
@@ -408,6 +407,7 @@ def extract_evidence(gene: str, cancer: str, question: str, tool_results: Dict[s
         lines += _cptac_lines("tumor_vs_normal", get("compare_cptac_tumor_normal_expression"), cancer)
         lines += _cptac_copy_number(get("analyze_cptac_cis_associations"), cancer)
         lines.append(_tcga_copy_number(get("analyze_tcga_cis_associations", target_omics="RNAseq"), "RNA"))
+        lines.append(_tcga_copy_number(get("analyze_tcga_cis_associations", target_omics="RPPA"), "protein (RPPA)"))
     lines += _cptac_lines("survival", get("analyze_cptac_gene_survival_associations"), cancer)
     lines += _tcga_survival(get("analyze_tcga_survival_associations"))
     if question == "target":

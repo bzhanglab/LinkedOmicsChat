@@ -151,8 +151,7 @@ Run `check_investigation.py` before changing the rating rules in `backend/servic
 `backend/data/investigation_cases/` (git-ignored), and fails if fewer than 3 known targets or more than 2 random
 genes rate moderate or strong, or if a known marker comes out in the wrong direction. Rules on significance alone
 rated random genes as often as known targets, because these cohorts are large; that is why tumor overexpression
-and copy number lean on LinkedOmics Targets' own calls. TCGA protein (RPPA) is left out: its source files give some
-genes identical or misaligned values, and that won't be fixed soon (see `TCGA_RPPA_UNAVAILABLE` in `linkedomics_server.py`).
+and copy number lean on LinkedOmics Targets' own calls.
 
 Run `check_literature.py` before changing the prompts or the comparison in `backend/services/literature_check.py`.
 It extracts claims again from about 110 saved abstracts (`backend/data/literature_cases/`, git-ignored) and checks
