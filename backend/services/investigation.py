@@ -167,8 +167,13 @@ def _tcga_copy_number(result: Optional[Dict[str, Any]], layer: str) -> Dict[str,
     if _is_error(result):
         return _failed("copy_number", "TCGA", layer, result)
     rows = result.get("results") or []
-    if not rows:
+    # The TCGA service answers a gene it lacks (most genes have no RPPA probe) with a gene_not_found row
+    if not rows or rows[0].get("error_code") == "gene_not_found":
         return _line("copy_number", "TCGA", layer, "no_data", note="No data for this gene")
+    if rows[0].get("error_code") == "insufficient_samples":
+        return _line("copy_number", "TCGA", layer, "no_data", note="Too few samples for this layer")
+    if rows[0].get("error"):
+        return _failed("copy_number", "TCGA", layer, rows[0])
     r, p = float(rows[0]["correlation"]), float(rows[0]["pvalue"])
     return _line("copy_number", "TCGA", layer, "tested", direction=(1 if r > 0 else -1) if p < 0.05 else None,
                  effect=r, effect_name="r", p=p, n=rows[0].get("n"))
@@ -189,6 +194,9 @@ def _tcga_survival(result: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if row.get("error"):
             # One layer can fail inside a good result, most often for too few samples (ovarian methylation,
             # which the TCGA service reports as insufficient_samples)
+            if row.get("error_code") == "gene_not_found":
+                out.append(_line("survival", "TCGA", layer, "no_data", note="No data for this gene"))
+                continue
             enough = row.get("error_code") != "insufficient_samples" and "Too few samples" not in str(row["error"])
             out.append(_line("survival", "TCGA", layer, "failed" if enough else "no_data",
                              note=str(row["error"])[-200:] if enough else "Too few samples for this layer"))
