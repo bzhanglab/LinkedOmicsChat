@@ -2,7 +2,8 @@
 Check for the literature check's claim extraction (services/literature_check.py).
 
 Extracts claims again from saved abstracts with the current prompt and verification, and compares them with
-hand-reviewed labels: findings that must be found, and misreadings that must never appear (a difference
+labels Claude wrote from the abstracts during development, not yet reviewed by a person: findings that must
+be found, and misreadings that must never appear (a difference
 between tumor regions read as tumor vs normal, SPP1 on macrophages, Ki-67 predicted from imaging, a
 pan-cancer statement mapped to one cancer). It also compares the claims with the saved data and checks their
 verdicts, including planted wrong claims that must come out "opposite", and maps cancer names as papers
@@ -37,7 +38,7 @@ PAIRS = [("SPP1", "PDAC"), ("SPP1", "LUAD"), ("CDK4", "BRCA"), ("CDK4", "LUAD"),
 
 TN, SV, NA = "tumor_vs_normal", "survival", "no_association"
 HI, POOR, BETTER = "higher_in_tumor", "higher_level_poorer_survival", "higher_level_better_survival"
-# Reviewed by hand on 2026-11-20 against each abstract: (claim type, direction, cancer)
+# Written by Claude from each abstract on 2026-11-20, not yet reviewed by a person: (claim type, direction, cancer)
 EXPECTED = {
     "42996528": [(TN, HI, "PDAC"), (SV, POOR, "PDAC")],
     "22461132": [(TN, HI, "PDAC"), (SV, BETTER, "PDAC")],

@@ -155,7 +155,8 @@ and copy number lean on LinkedOmics Targets' own calls.
 
 Run `check_literature.py` before changing the prompts or the comparison in `backend/services/literature_check.py`.
 It extracts claims again from about 110 saved abstracts (`backend/data/literature_cases/`, git-ignored) and checks
-them against hand-reviewed labels: at least 60% of the expected findings found, none of the known misreadings (a
+them against labels Claude wrote from the abstracts during development, not yet reviewed by a person: at least 60%
+of the expected findings found, none of the known misreadings (a
 difference between tumor regions read as tumor vs normal, SPP1 on macrophages, Ki-67 predicted from imaging, a
 pan-cancer statement mapped to one cancer), the expected verdicts on saved data, and planted wrong claims coming out
 "opposite". It costs about half a cent. The labels name PubMed IDs, so after `--collect` some may drop out.
