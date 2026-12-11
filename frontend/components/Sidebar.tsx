@@ -22,6 +22,8 @@ import { useTheme } from "@/components/ThemeProvider"
 
 type View = "chat" | "tools" | "usecases"
 
+const iconButton = "p-2 rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground transition-colors"
+
 // Pages outside the chat; they open in a new tab so a chat in progress stays open
 const pageLinks = [
     { label: "Documentation", href: "/docs", icon: BookOpen },
@@ -48,6 +50,8 @@ export function Sidebar({ currentView, onViewChange, currentSessionId, onSession
     const [isCollapsed, setIsCollapsed] = useState(false)
     const { user, logout, isGuest } = useAuth()
     const { theme, setTheme } = useTheme()
+    const cycleTheme = () => setTheme(theme === "light" ? "dark" : theme === "dark" ? "system" : "light")
+    const ThemeIcon = theme === "dark" ? Moon : theme === "light" ? Sun : Monitor
 
     const handleNavClick = (view: View, placeholder?: boolean) => {
         if (!placeholder) {
@@ -110,7 +114,7 @@ export function Sidebar({ currentView, onViewChange, currentSessionId, onSession
             </div>
 
             {/* Navigation */}
-            <nav className={cn("p-4 space-y-2 border-b border-border", isCollapsed && "p-2")}>
+            <nav className={cn("p-3 space-y-1 border-b border-border", isCollapsed && "p-2")}>
                 {navItems.filter((item) => !item.hidden).map((item, index) => {
                     const Icon = item.icon
                     const isActive = currentView === item.id
@@ -130,7 +134,7 @@ export function Sidebar({ currentView, onViewChange, currentSessionId, onSession
                                 }}
                                 className={cn(
                                     "w-full flex items-center rounded-lg transition-all font-medium relative",
-                                    isCollapsed ? "justify-center p-3" : "gap-3 px-4 py-3 text-left",
+                                    isCollapsed ? "justify-center p-3" : "gap-3 px-4 py-2 text-left text-sm",
                                     item.placeholder && "opacity-50 cursor-not-allowed",
                                     !item.placeholder && isActive
                                         ? "bg-primary text-primary-foreground shadow-md"
@@ -154,7 +158,7 @@ export function Sidebar({ currentView, onViewChange, currentSessionId, onSession
                         </div>
                     )
                 })}
-                {!isCollapsed && <div className="my-3 border-t border-border" />}
+                {!isCollapsed && <div className="my-2 border-t border-border" />}
                 {pageLinks.map(({ label, href, icon: Icon }) => (
                     <a
                         key={href}
@@ -163,7 +167,7 @@ export function Sidebar({ currentView, onViewChange, currentSessionId, onSession
                         rel="noopener noreferrer"
                         className={cn(
                             "w-full flex items-center rounded-lg transition-all font-medium text-muted-foreground hover:bg-accent hover:text-accent-foreground",
-                            isCollapsed ? "justify-center p-3" : "gap-3 px-4 py-3 text-left"
+                            isCollapsed ? "justify-center p-3" : "gap-3 px-4 py-2 text-left text-sm"
                         )}
                         title={isCollapsed ? label : undefined}
                     >
@@ -200,57 +204,34 @@ export function Sidebar({ currentView, onViewChange, currentSessionId, onSession
                 )}
             </div>
 
-            {/* Footer */}
-            <div className={cn("p-4 border-t border-border space-y-2", isCollapsed && "p-2")}>
-                {!isCollapsed && user && (
-                    <div className="px-4 py-2 mb-2 text-sm">
-                        <p className="font-medium text-foreground">{user.username}</p>
-                        <p className="text-xs text-muted-foreground truncate">{user.email}</p>
-                    </div>
-                )}
-                {!isCollapsed && isGuest && (
-                    <div className="px-4 py-2 mb-2 text-sm">
-                        <p className="font-medium text-foreground">Guest</p>
-                        <p className="text-xs text-muted-foreground">Session not saved</p>
-                    </div>
-                )}
-                {/* Theme toggle */}
+            {/* Footer: one row for the account, admin, theme and logout, so the chat list keeps its height on laptop screens */}
+            <div className={cn("p-3 border-t border-border space-y-2", isCollapsed && "p-2")}>
                 {!isCollapsed ? (
-                    <div className="px-4 py-2">
+                    <div className="flex items-center gap-1">
+                        <p className="flex-1 min-w-0 px-2 text-sm font-medium text-foreground truncate" title={user?.email || undefined}>
+                            {user ? user.username : isGuest ? "Guest" : ""}
+                        </p>
                         {user?.is_admin && (
-                            <a
-                                href="/admin"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="mb-3 flex items-center gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-sm font-medium text-foreground hover:bg-accent hover:text-accent-foreground transition-colors"
-                            >
+                            <a href="/admin" target="_blank" rel="noopener noreferrer" className={iconButton} title="Admin dashboard">
                                 <Shield className="h-4 w-4 text-teal-600 dark:text-teal-400" />
-                                Admin Dashboard
                             </a>
                         )}
-                        <p className="text-xs text-muted-foreground mb-2">Theme</p>
-                        <div className="grid grid-cols-3 gap-1">
-                            {([
-                                { value: "light", icon: Sun, label: "Light" },
-                                { value: "dark", icon: Moon, label: "Dark" },
-                                { value: "system", icon: Monitor, label: "System" },
-                            ] as const).map(({ value, icon: Icon, label }) => (
-                                <button
-                                    key={value}
-                                    onClick={() => setTheme(value)}
-                                    className={cn(
-                                        "flex flex-col items-center gap-1 py-1.5 rounded-md text-xs font-medium transition-colors",
-                                        theme === value
-                                            ? "bg-primary/10 text-primary border border-primary/30"
-                                            : "text-muted-foreground hover:bg-accent hover:text-accent-foreground border border-transparent"
-                                    )}
-                                    title={label}
-                                >
-                                    <Icon className="h-3.5 w-3.5" />
-                                    {label}
-                                </button>
-                            ))}
-                        </div>
+                        <button onClick={cycleTheme} className={iconButton} title={`Theme: ${theme}`}>
+                            <ThemeIcon className="h-4 w-4" />
+                        </button>
+                        {isGuest ? (
+                            <button
+                                onClick={() => { window.location.href = "/login" }}
+                                className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-sm font-medium text-muted-foreground hover:bg-accent hover:text-accent-foreground transition-colors"
+                            >
+                                <LogOut className="h-4 w-4" />
+                                Sign in
+                            </button>
+                        ) : (
+                            <button onClick={logout} className={iconButton} title="Logout">
+                                <LogOut className="h-4 w-4" />
+                            </button>
+                        )}
                     </div>
                 ) : (
                     <div className="space-y-2">
@@ -266,28 +247,23 @@ export function Sidebar({ currentView, onViewChange, currentSessionId, onSession
                             </a>
                         )}
                         <button
-                            onClick={() => setTheme(theme === "light" ? "dark" : theme === "dark" ? "system" : "light")}
+                            onClick={cycleTheme}
                             className="w-full flex justify-center p-3 rounded-lg text-muted-foreground hover:bg-accent hover:text-accent-foreground transition-colors"
                             title={`Theme: ${theme}`}
                         >
-                            {theme === "dark" ? <Moon className="h-5 w-5" /> : theme === "light" ? <Sun className="h-5 w-5" /> : <Monitor className="h-5 w-5" />}
+                            <ThemeIcon className="h-5 w-5" />
+                        </button>
+                        <button
+                            onClick={isGuest ? () => { window.location.href = "/login" } : logout}
+                            className="w-full flex items-center rounded-lg transition-all font-medium justify-center p-3 text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                            title={isGuest ? "Sign in" : "Logout"}
+                        >
+                            <LogOut className="h-5 w-5" />
                         </button>
                     </div>
                 )}
-                <button
-                    onClick={isGuest ? () => { window.location.href = "/login" } : logout}
-                    className={cn(
-                        "w-full flex items-center rounded-lg transition-all font-medium",
-                        isCollapsed ? "justify-center p-3" : "gap-3 px-4 py-3 text-left",
-                        "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-                    )}
-                    title={isCollapsed ? (isGuest ? "Sign in" : "Logout") : undefined}
-                >
-                    <LogOut className="h-5 w-5" />
-                    {!isCollapsed && <span>{isGuest ? "Sign in" : "Logout"}</span>}
-                </button>
                 {!isCollapsed && (
-                    <p className="px-4 pt-1 text-xs text-muted-foreground">
+                    <p className="px-2 text-xs text-muted-foreground">
                         &copy; 2026 Zhang Lab &middot;{" "}
                         <a href="https://github.com/bzhanglab/LinkedOmicsChat/issues" target="_blank" rel="noopener noreferrer" className="hover:underline">Feedback</a>
                         {process.env.NEXT_PUBLIC_APP_VERSION && (
