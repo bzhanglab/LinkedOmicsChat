@@ -102,7 +102,7 @@ export function GeneListDialog({
                     <AlertDialogTitle>Attach a gene list</AlertDialogTitle>
                     <AlertDialogDescription>
                         Upload a text, CSV, or TSV file, or paste gene symbols, Ensembl IDs, or UniProt accessions.
-                        Enrichment uses the whole list; per-gene analyses, such as survival or drug targets, use the first 50 genes.
+                        Enrichment uses the whole list, and Match to treatments the first 500 genes. Per-gene analyses, such as survival or drug targets, use the first 50.
                     </AlertDialogDescription>
                 </AlertDialogHeader>
                 <div className="space-y-3">
