@@ -2313,19 +2313,25 @@ const EXPORT_FORMATS: { format: ExportFormat; label: string; description: string
 
 const ExportSessionControl = memo(function ExportSessionControl({
     sessionId,
+    guestMessages,
 }: {
     sessionId: string | null
+    // A guest's chat isn't saved, so its export is built from the messages on screen
+    guestMessages?: ChatMessage[]
 }) {
     const [dialogOpen, setDialogOpen] = useState(false)
     const [exporting, setExporting] = useState<ExportFormat | null>(null)
     const [exportError, setExportError] = useState<string | null>(null)
 
     const handleExport = useCallback(async (format: ExportFormat) => {
-        if (!sessionId || exporting) return
+        if ((!sessionId && !guestMessages) || exporting) return
         try {
             setExporting(format)
             setExportError(null)
-            const messages = await fetchExportMessages(sessionId)
+            // The guest copy starts at the first question, leaving out the greeting
+            const messages = sessionId
+                ? await fetchExportMessages(sessionId)
+                : guestMessages!.slice(Math.max(0, guestMessages!.findIndex((m) => m.role === "user")))
             if (format === "html") {
                 await downloadSessionExport(messages)
             } else if (format === "python") {
@@ -2340,7 +2346,7 @@ const ExportSessionControl = memo(function ExportSessionControl({
         } finally {
             setExporting(null)
         }
-    }, [sessionId, exporting])
+    }, [sessionId, guestMessages, exporting])
 
     return (
         <>
@@ -2353,7 +2359,7 @@ const ExportSessionControl = memo(function ExportSessionControl({
                 }}
                 className="gap-2"
                 title="Export session"
-                disabled={!sessionId}
+                disabled={!sessionId && !guestMessages}
             >
                 <Download className="w-4 h-4" />
                 Export
@@ -2479,6 +2485,8 @@ export const ChatInterface = memo(function ChatInterface({
         "Help me prioritize KRAS and PIK3CA as therapeutic targets",
     ])
     const showSessionActions = !isGuest && !!sessionId
+    // Guests can export once they have asked something; sharing needs a saved chat, so it stays for signed-in users
+    const canExportAsGuest = isGuest && messages.some((m) => m.role === "user")
 
     useEffect(() => {
         if (!pendingSearchTarget) {
@@ -3441,6 +3449,9 @@ export const ChatInterface = memo(function ChatInterface({
                     )}
                     {showSessionActions && (
                         <ExportSessionControl sessionId={sessionId} />
+                    )}
+                    {!showSessionActions && canExportAsGuest && (
+                        <ExportSessionControl sessionId={null} guestMessages={messages} />
                     )}
                 </div>
             )}
