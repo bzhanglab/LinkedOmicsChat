@@ -33,7 +33,17 @@ from typing_extensions import Annotated, TypedDict
 
 from core.config import settings
 from core.llm_factory import LLMFactory
+from services import investigation, literature_check
 from services.mcp_aggregator import MCPAggregator
+from services.number_check import check_numbers
+from mcp_servers.signature_matching import compact_for_model as signature_compact_for_model
+from services.repeat_workflow import (
+    MAX_REPEAT_CALLS,
+    MAX_REPEAT_GENES,
+    combined_table as repeat_combined_table,
+    detail_results as repeat_detail_results,
+    plan_repeat,
+)
 from services.tool_categories import TOOL_SOURCE_KEY as _CANONICAL_SOURCE_KEY
 
 logger = logging.getLogger(__name__)
@@ -71,6 +81,10 @@ class AgentState(TypedDict):
     workflow: str
     # Planner decision: intent, approach, and optional clarification request
     query_plan: Optional[Dict[str, Any]]
+    # Genes from a list the user attached to this question (checked symbols, in the list's order)
+    gene_list: List[str]
+    # For a repeat of an earlier answer: its steps, genes, and calls (services/repeat_workflow.plan_repeat)
+    repeat_plan: Optional[Dict[str, Any]]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -703,6 +717,7 @@ _TOOL_SCOPE_MAP: Dict[str, tuple[str, ...]] = {
         "linkedomics::meta_analyze_response_gene_sets",
         "linkedomics::rank_study_response_genes",
         "linkedomics::rank_study_response_gene_sets",
+        "linkedomics::match_signature_to_treatment_response",
     ),
     "trials_genes": (
         "linkedomics::meta_analyze_response_genes",
@@ -842,6 +857,11 @@ _TRIAL_META_GENE_KEYWORDS = (
 _TRIAL_META_PATHWAY_KEYWORDS = (
     "pathway", "pathways", "gene set", "gene sets", "geneset", "genesets",
     "signature", "signatures",
+)
+
+_OWN_LIST_PHRASES = (
+    "my list", "my gene list", "my genes", "my signature", "my gene set", "my geneset",
+    "our signature", "our genes", "this list", "this signature", "these genes", "attached list",
 )
 
 _TRIAL_META_INTENT_KEYWORDS = (
@@ -1144,6 +1164,126 @@ _CANCER_TYPE_MAP: Dict[str, str] = {
     "CESC": "cervical squamous cell carcinoma (CESC)",
     "LAML": "acute myeloid leukemia (LAML)",
 }
+
+# An attached gene list reaches the tools through this placeholder, so the model never has to
+# copy hundreds of genes into a tool call. Enrichment gets the whole list; the per-gene batch
+# tools, which take about 0.3-0.9 s per gene, get the first 50.
+_GENE_LIST_PLACEHOLDER = "MY_LIST"
+_GENE_LIST_PER_GENE_LIMIT = 50
+
+
+def _is_gene_list_placeholder(value: Any) -> bool:
+    """True for the gene list placeholder, sent as a string or as a one-item list."""
+    if isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    return isinstance(value, str) and value.strip().upper() == _GENE_LIST_PLACEHOLDER
+
+
+# A gene report runs the same analyses for one gene every time, without the model choosing tools:
+# "Report on ERBB2", "Gene report for ERBB2", "Gene report: ERBB2", or "ERBB2 gene report"
+_GENE_REPORT_RE = re.compile(
+    r"^\s*(?:(?:gene\s+)?report\s+(?:on|for|about)\s+(?P<a>[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?)"
+    r"|gene\s+report\s*:\s*(?P<b>[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?)"
+    r"|(?P<c>[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?)\s+gene\s+report)\s*[.?!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def tool_calls_from_raw_results(raw_results: Any) -> List[Dict[str, Any]]:
+    """List the tool calls behind an answer (tool ID, inputs, status) in the order they ran."""
+    calls: List[Dict[str, Any]] = []
+    if not isinstance(raw_results, dict):
+        return calls
+    for key, wrapped in raw_results.items():
+        if not isinstance(wrapped, dict) or "_args" not in wrapped:
+            continue
+        result = wrapped.get("_result")
+        status = wrapped.get("_data_status") or ("error" if isinstance(result, dict) and "error" in result else "ok")
+        calls.append({"tool_id": key.rsplit("#", 1)[0], "arguments": wrapped["_args"], "status": status})
+    return calls
+
+
+def _parse_gene_report_request(query: str) -> Optional[str]:
+    """The gene symbol a report request names, or None when the query is not one."""
+    match = _GENE_REPORT_RE.match(query or "")
+    gene = next((g for g in (match.groups() if match else ()) if g), None)
+    return gene.upper() if gene and gene.upper() in _VALID_GENES else None
+
+
+
+
+def _gene_report_calls(gene: str) -> List[tuple[str, Dict[str, Any]]]:
+    """The report's analyses, in the order its sections appear."""
+    return [
+        ("linkedomics::compare_cptac_tumor_normal_expression", {"protein": gene}),
+        ("linkedomics::analyze_cptac_gene_survival_associations", {"protein": gene}),
+        ("linkedomics::analyze_tcga_survival_associations", {"gene": gene, "omics": "RNAseq"}),
+        ("linkedomics::get_drug_target_profile", {"protein": gene}),
+        ("linkedomics::search_gene_response_trials", {"protein": gene}),
+        ("linkedomics::get_funmap_functional_neighborhood", {"protein": gene}),
+        ("literature::search_pubmed_articles", {"query": f"{gene} cancer", "max_results": 5}),
+    ]
+
+
+def _gene_report_literature_section(raw_results: Dict[str, Any]) -> str:
+    """A gene report's PubMed results as a short list of articles with links."""
+    lines: List[str] = []
+    for key, wrapped in raw_results.items():
+        if not key.startswith("literature::search_pubmed_articles") or not isinstance(wrapped, dict):
+            continue
+        for article in ((wrapped.get("_result") or {}).get("articles") or [])[:5]:
+            title = str(article.get("title") or "").strip().rstrip(".")
+            if not title:
+                continue
+            where = ", ".join(str(part) for part in (article.get("journal"), article.get("year")) if part)
+            link = f" [PubMed]({article['pubmed_url']})" if article.get("pubmed_url") else ""
+            lines.append(f"- {title}{f' ({where})' if where else ''}.{link}")
+    if not lines:
+        return ""
+    return "## Recent literature\n\n" + "\n".join(lines) + "\n\n> **Source:** [PubMed](#source:pubmed)\n"
+
+
+# Report sections in reading order, by the start of their headings
+_GENE_REPORT_SECTION_ORDER = (
+    "cancer expression", "overall survival", "tcga survival", "drug target",
+    "clinical trial", "funmap", "recent literature",
+)
+
+
+# An investigation's analyses in the order of its evidence table
+_INVESTIGATION_SECTION_ORDER = (
+    "cancer expression", "cis-correlations", "tcga cis", "overall survival", "tcga survival",
+    "drug target", "clinical trial", "funmap",
+)
+
+
+def _order_gene_report_sections(message: str, order: tuple = _GENE_REPORT_SECTION_ORDER) -> str:
+    """Put a report's "## " sections in the report's order; text before the first heading stays first."""
+    parts = re.split(r"(?m)^(?=## )", message)
+    head, sections = (parts[0], parts[1:]) if parts and not parts[0].startswith("## ") else ("", parts)
+
+    def rank(section: str) -> int:
+        heading = section[3:].lower()
+        return next((i for i, prefix in enumerate(order) if heading.startswith(prefix)), len(order))
+
+    ordered = sorted(sections, key=rank)  # stable: sections of one kind keep their order
+    return (head + "".join(s.rstrip() + "\n\n" for s in ordered)).strip()
+
+
+def _gene_report_summary_query(gene: str) -> str:
+    """What the summary step is asked to write for a gene report, in place of the user's short request.
+
+    Avoids "versus", "vs", "compare", and "rank": the summary step reads those as a multi-gene
+    comparison and then demands a longer summary naming each gene it found in this text. Avoids
+    words that are also gene symbols ("an" is AN), which would get empty "Data unavailable" sections.
+    Leaves out the literature: the report lists it in its own section, and the summary step does not
+    see it, so asking for it gets "literature results were not included".
+    """
+    return (
+        f"Gene report for {gene}: summarize what these analyses show about {gene}: expression in "
+        "tumors and adjacent normal tissue and survival in CPTAC cohorts, survival across TCGA cohorts, its "
+        "drug-target profile, treatment response in clinical trial cohorts, and its FunMap functional neighbors."
+    )
 _RESULT_EMPTY_STATUS = {"error", "unavailable", "missing", "not_found", "no_studies", "no_data"}
 _EMPTY_TEXT_MARKERS = (
     "data unavailable",
@@ -1386,8 +1526,12 @@ def _infer_trials_route_decision(query: str) -> RouteDecision:
     normalized = re.sub(r"\s+", " ", (query or "").strip().lower())
     padded = f" {normalized} "
 
-    # Keep study-specific and study-discovery requests on the broader trials workflow.
+    # Keep study-specific and study-discovery requests on the broader trials workflow, and
+    # questions about the user's own list or signature, which the broader workflow matches
+    # against treatment response ("does my signature predict ..." is not a pathway meta-analysis).
     if "study" in normalized or "studies" in normalized or re.search(r"\bgse\d+\b", normalized, re.IGNORECASE):
+        return RouteDecision(tool_scope="trials", workflow="clinical_trials")
+    if any(phrase in normalized for phrase in _OWN_LIST_PHRASES):
         return RouteDecision(tool_scope="trials", workflow="clinical_trials")
 
     has_meta_intent = any(keyword in normalized for keyword in _TRIAL_META_INTENT_KEYWORDS)
@@ -1788,6 +1932,24 @@ def _compact_drug_target(content: str) -> str:
     return json.dumps(data)
 
 
+def _compact_signature_matching(content: str) -> str:
+    """Overview fields and the top studies; all rows stay in the raw results for the table."""
+    try:
+        payload = json.loads(content)
+    except Exception:
+        return content
+    return json.dumps(signature_compact_for_model(payload)) if isinstance(payload, dict) else content
+
+
+def agent_view_of_results(raw_results: Dict[str, Any]) -> str:
+    """The tool results as the agent read them (its compacted tool messages), for checking the
+    numbers in text the agent wrote itself."""
+    return "\n".join(
+        _compact_tool_message(key.rsplit("#", 1)[0], json.dumps(wrapped.get("_result"), default=str))
+        for key, wrapped in (raw_results or {}).items() if isinstance(wrapped, dict)
+    )
+
+
 def _compact_tool_message(tool_name: str, content: str) -> str:
     """Shrink tool outputs for the LLM while keeping raw payloads elsewhere.
 
@@ -1805,6 +1967,8 @@ def _compact_tool_message(tool_name: str, content: str) -> str:
         compacted = _compact_funmap(content)
     elif bare in ("get_drug_target_profile", "batch_get_drug_target_profiles"):
         compacted = _compact_drug_target(content)
+    elif bare == "match_signature_to_treatment_response":
+        compacted = _compact_signature_matching(content)
     else:
         compacted = content
     compacted = _strip_internal_fields(compacted)
@@ -1892,6 +2056,7 @@ def _make_tool_node(tools: List[BaseTool]):
         active_gene = state.get("active_gene")
         requested_identifiers = list(state.get("requested_identifiers") or [])
         allow_active_gene_reference = bool(state.get("allow_active_gene_reference"))
+        gene_list = list(state.get("gene_list") or [])
         call_counts: Dict[str, int] = {}
         for existing_key in new_results:
             base_key, sep, suffix = existing_key.rpartition("#")
@@ -1906,7 +2071,16 @@ def _make_tool_node(tools: List[BaseTool]):
             args = dict(tc["args"])
             call_id = tc["id"]
 
-            validation_error = _validate_tool_identifier_integrity(
+            filled_from_list = bool(gene_list) and _is_gene_list_placeholder(args.get("proteins"))
+            if filled_from_list:
+                # Enrichment and signature matching take the whole list (they cap it themselves)
+                whole_list = _bare_tool_name(original_tool_name) in {
+                    "run_webgestalt_go_enrichment", "match_signature_to_treatment_response",
+                }
+                args["proteins"] = list(gene_list) if whole_list else gene_list[:_GENE_LIST_PER_GENE_LIMIT]
+
+            # The guard stops genes the model invented; genes from the user's own list skip it
+            validation_error = None if filled_from_list else _validate_tool_identifier_integrity(
                 tool_name=original_tool_name,
                 args=args,
                 requested_identifiers=requested_identifiers,
@@ -2072,6 +2246,7 @@ def _build_tool_source_url(bare_tool_name: str, args: dict) -> Optional[str]:
         "search_gene_set_response_trials":       lambda a: f"{trials_home}/treatment_gene_set/",
         "rank_study_response_genes":       lambda a: f"{trials_home}/treatment_gene/",
         "rank_study_response_gene_sets":   lambda a: f"{trials_home}/treatment_gene_set/",
+        "match_signature_to_treatment_response": lambda a: f"{trials_home}/",
     }
     if bare_tool_name in _ARGS_TEMPLATES:
         try:
@@ -2138,7 +2313,11 @@ def _inlineize_source_blockquotes(text: str) -> str:
             stripped = output[idx].strip()
             if not stripped:
                 continue
-            if stripped.startswith(("#", ">", "|", "[PLOT:", "[NETWORK:", "[TABLE:", "```")):
+            if stripped.startswith("#"):
+                # A section with only plots or tables keeps its source on its own line, rather than
+                # passing it to the previous section's text
+                break
+            if stripped.startswith((">", "|", "[PLOT:", "[NETWORK:", "[TABLE:", "```")):
                 continue
             if "#source:" not in stripped:
                 output[idx] = output[idx].rstrip() + f" {source_markup}"
@@ -3278,7 +3457,8 @@ PLANNING RULES:
 - Clinical trial tools are only relevant when the user asks about drugs, treatments, or clinical trials — never call them for survival or expression queries. Use the right tool for the question:
   - Single gene → which drugs/studies predict response: `search_gene_response_trials`
   - Multiple genes → use `batch_search_gene_response_trials` instead of calling `search_gene_response_trials` repeatedly
-  - Pathway/gene set → drug sensitivity/resistance: `search_gene_set_response_trials`
+  - Pathway/gene set → drug sensitivity/resistance: `search_gene_set_response_trials` (named MSigDB sets only)
+  - The user's own gene list or signature (an attached list, or 5 or more genes they typed) → which treatments it predicts response or resistance to: `match_signature_to_treatment_response`. Report the treatment classes where most studies fall on one side (`by_treatment_class`), not only single studies, and say these are associations in past studies.
   - Study details/abstract: `get_trial_study_details`
   - Which studies exist for a drug/cancer: `search_trial_studies`
   - Top gene biomarkers across studies (treatment-centric): `meta_analyze_response_genes`
@@ -3288,7 +3468,7 @@ PLANNING RULES:
   - Workflow — study-specific analysis: call `search_trial_studies` first to find matching studies, then `rank_study_response_genes` or `rank_study_response_gene_sets` on a specific study ID, then optionally `get_trial_study_details` for context
 - For cross-study biomarker discovery, match the modality exactly:
   - If the user asks for genes / biomarkers / markers, call only `meta_analyze_response_genes`.
-  - If the user asks for pathways / gene sets / signatures, call only `meta_analyze_response_gene_sets`.
+  - If the user asks for pathways / gene sets / signatures, call only `meta_analyze_response_gene_sets` — except for the user's own list or signature, which goes to `match_signature_to_treatment_response`.
   - Do NOT call both unless the user explicitly asks for both genes and pathways/signatures.
 - IMPORTANT — drug name resolution: when the user specifies a broad or nested treatment class, use the `treatment_category` parameter (not `drugs`) in `search_trial_studies`, `meta_analyze_response_genes`, and `meta_analyze_response_gene_sets`. The tool accepts convenience aliases and ClinicalOmicsDB treatment-tree labels, then expands them to the correct treatment labels automatically.
   - "chemotherapy" / "chemo" / "cytotoxic" → treatment_category="Chemotherapy"
@@ -3612,6 +3792,8 @@ DIRECT RESPONSE RULES:
         session_goal: Optional[str] = None,
         force_identifier_resolution: bool = False,
         pre_resolved_identifiers: Optional[Dict[str, str]] = None,
+        gene_list_name: Optional[str] = None,
+        gene_list: Optional[List[str]] = None,
     ) -> str:
         """Build a scope-aware system prompt."""
         workflow_constraint = self._build_workflow_constraint(
@@ -3650,6 +3832,21 @@ DIRECT RESPONSE RULES:
                 "single-gene tools repeatedly. A single batch call is preferred over "
                 "multiple sequential single-gene calls.\n"
             )
+        if gene_list:
+            per_gene = min(len(gene_list), _GENE_LIST_PER_GENE_LIMIT)
+            prompt += (
+                f"\nUPLOADED GENE LIST: The user attached a gene list, \"{gene_list_name}\", with {len(gene_list)} "
+                f"genes; it starts {', '.join(gene_list[:10])}. When the question is about their list "
+                "(\"my list\", \"my genes\", \"these genes\", \"the uploaded genes\"), pass the single value "
+                f"\"{_GENE_LIST_PLACEHOLDER}\" as the `proteins` argument of a batch tool, of "
+                "`run_webgestalt_go_enrichment`, or of `match_signature_to_treatment_response` (for which "
+                "treatments the list predicts response or resistance to), and never type out genes from the "
+                f"list yourself. The app fills in the genes: all {len(gene_list)} for enrichment and treatment "
+                f"response matching (up to 500), and the first {per_gene} for the per-gene batch tools."
+            )
+            if len(gene_list) > per_gene:
+                prompt += f" When you report per-gene results, say they cover the first {per_gene} genes of the list."
+            prompt += " Questions that name specific genes are answered for those genes as usual.\n"
         return prompt
 
     def _rebuild_graph(
@@ -3663,11 +3860,13 @@ DIRECT RESPONSE RULES:
         session_goal: Optional[str] = None,
         force_identifier_resolution: bool = False,
         pre_resolved_identifiers: Optional[Dict[str, str]] = None,
+        gene_list_name: Optional[str] = None,
+        gene_list: Optional[List[str]] = None,
     ):
         """(Re)build the compiled LangGraph with current MCP tools, and return it.
 
         Concurrent requests each run the graph returned to them: its prompt carries that request's
-        session goal and active gene, so a request must not run a graph another one built into self._graph."""
+        session goal and gene list, so a request must not run a graph another one built into self._graph."""
         if not self.llm:
             logger.warning("[LangGraph] No LLM available, graph not built.")
             return None
@@ -3680,6 +3879,7 @@ DIRECT RESPONSE RULES:
             active_cancer_type=active_cancer_type, session_goal=session_goal,
             force_identifier_resolution=force_identifier_resolution,
             pre_resolved_identifiers=pre_resolved_identifiers,
+            gene_list_name=gene_list_name, gene_list=gene_list,
         )
         self._graph = build_graph(self.llm, self._tools, system_prompt)
         logger.info(
@@ -3966,6 +4166,7 @@ DIRECT RESPONSE RULES:
         client_ip: Optional[str],
         *,
         log_prefix: str,
+        gene_list: Optional[Dict[str, Any]] = None,
     ) -> tuple[Dict[str, Any], str, str, Optional[AgentState], Optional[QueryPlan]]:
         """Load session context, rebuild the graph, and prepare the initial state."""
         session = await self._get_session(session_id, user_id, client_ip=client_ip)
@@ -4064,12 +4265,21 @@ DIRECT RESPONSE RULES:
             for token in requested_identifiers
         )
 
+        # An attached list comes from the browser, so its genes are checked again here
+        list_genes = list(dict.fromkeys(
+            str(gene).strip().upper() for gene in (gene_list or {}).get("genes") or []
+            if str(gene).strip().upper() in _VALID_GENES
+        ))
+        list_name = re.sub(r"\s+", " ", str((gene_list or {}).get("name") or "Pasted list")).strip()[:100]
+
         graph = self._rebuild_graph(
             active_gene=effective_active_gene, tool_scope=tool_scope, workflow=workflow, multi_gene=multi_gene,
             active_cancer_type=active_cancer_type,
             session_goal=session_goal or None,
             force_identifier_resolution=force_identifier_resolution,
             pre_resolved_identifiers=pre_resolved_identifiers or None,
+            gene_list_name=list_name if list_genes else None,
+            gene_list=list_genes or None,
         )
 
         history_limit = self._history_limit_for_scope(tool_scope)
@@ -4090,6 +4300,7 @@ DIRECT RESPONSE RULES:
             "tool_scope": tool_scope,
             "workflow": workflow,
             "query_plan": query_plan.model_dump() if query_plan else None,
+            "gene_list": list_genes,
         }
         return session, effective_query, active_gene, initial_state, query_plan, graph
 
@@ -4455,23 +4666,74 @@ DIRECT RESPONSE RULES:
         clarification_options_from_llm = _parse_clarification_options(llm_summary)
         if clarification_options_from_llm:
             llm_summary = _strip_options_line(llm_summary)
+        # Options after tools returned data are follow-up offers, not a clarification question,
+        # so the results are still formatted (plots and tables) and the options become buttons
+        asks_clarification = bool(clarification_options_from_llm) and not any(
+            isinstance(v, dict) and v.get("_data_status") == "ok" for v in raw_results.values()
+        )
 
         rich_message = llm_summary
         suggestions: List[str] = []
 
+        is_report = final_state.get("workflow") == "gene_report"
+        repeat_plan = final_state.get("repeat_plan") if final_state.get("workflow") == "repeat" else None
+        investigated = final_state.get("investigation") if final_state.get("workflow") == "investigation" else None
+        checked = final_state.get("literature_check") if final_state.get("workflow") == "literature_check" else None
+
         async def _format():
-            if clarification_options_from_llm:
+            if asks_clarification:
                 return llm_summary, llm_summary, tools_used, raw_results, []
             if raw_results and self._parent is not None:
                 try:
-                    formatted = await self._parent._generate_response(
-                        effective_query, raw_results, session, intent="research", usage_tracker=usage_tracker
+                    # Mixed LinkedOmics and literature results are formatted on the assumption that the
+                    # agent's own text covers the literature. A gene report has no agent text, so its
+                    # literature is listed separately and the rest is formatted as for any answer.
+                    format_results = (
+                        {k: v for k, v in raw_results.items() if not k.startswith("literature::")} if is_report
+                        else repeat_detail_results(repeat_plan, raw_results) if repeat_plan
+                        # The evidence table already says which analyses had no data; a literature check
+                        # lists its papers in its own table
+                        else {k: v for k, v in raw_results.items()
+                              if v.get("_data_status") != "empty" and not k.startswith("literature::")} if investigated or checked
+                        else raw_results
                     )
+                    # With nothing left to show, the formatter would write a free reply of its own under
+                    # a report built from rules, so an investigation or literature check skips it
+                    formatted = await self._parent._generate_response(
+                        effective_query, format_results, session, intent="research", usage_tracker=usage_tracker,
+                        # A repeat has no written answer, and draws each multi-gene step as one heatmap;
+                        # an investigation's summary is written from its ratings instead
+                        summarize=not repeat_plan and not investigated and not checked,
+                        combined_min_genes=2 if repeat_plan else None,
+                    ) if format_results or not (investigated or checked) else {}
+                    if investigated or checked:
+                        formatted = {**formatted, "raw_results": raw_results}
+                        formatted["message"] = _order_gene_report_sections(
+                            formatted.get("message") or "", _INVESTIGATION_SECTION_ORDER,
+                        )
+                        # A literature check with no findings has nothing to summarize; its report says so
+                        formatted["summary"] = await self._written_summary(
+                            investigation.summary_prompt(investigated) if investigated
+                            else literature_check.summary_prompt(checked["result"], checked["papers"]),
+                            usage_tracker, log_prefix,
+                        ) if investigated or checked["result"]["claims"] else ""
+                    if repeat_plan:
+                        # Keep every call in the saved answer; the combined table is added after the
+                        # source lines are placed, so none of them attaches to its notes. Details
+                        # follow the report's order, as the table's columns do.
+                        formatted = {**formatted, "raw_results": raw_results}
+                        formatted["message"] = _order_gene_report_sections(formatted.get("message") or "")
+                    if is_report:
+                        # Keep every call, literature included, in the saved answer for the exports
+                        formatted = {**formatted, "raw_results": raw_results}
+                        literature = _gene_report_literature_section(raw_results)
+                        sections = f"{(formatted.get('message') or '').rstrip()}\n\n{literature}" if literature else formatted.get("message") or ""
+                        formatted["message"] = _order_gene_report_sections(sections)
                     _msg = formatted.get("message") or ""
                     _summary = formatted.get("summary") or ""
                     _placeholder = {"", "No LinkedOmics results.", "No response generated."}
                     msg_out = _msg if _msg.strip() and _msg.strip() not in _placeholder else llm_summary
-                    if not msg_out.strip() and raw_results:
+                    if not msg_out.strip() and raw_results and not (investigated or checked):
                         lines = ["Here are the results from the tools that were called:\n"]
                         for key, val in raw_results.items():
                             tool_name = key.rsplit("#", 1)[0].replace("::", " › ")
@@ -4515,13 +4777,29 @@ DIRECT RESPONSE RULES:
         display_summary = _normalize_duplicate_markdown_headings(display_summary)
         rich_message = _ensure_webgestalt_enrichment_summary(rich_message, raw_results_final, section=True)
         display_summary = _ensure_webgestalt_enrichment_summary(display_summary, raw_results_final)
-        display_summary = _ensure_tool_result_coverage_summary(display_summary, raw_results_final, effective_query)
+        # A report lists its literature in its own section, so the summary need not mention it;
+        # a repeat has no summary at all, its combined table covers every step
+        coverage_results = (
+            {} if repeat_plan or investigated or checked
+            else {k: v for k, v in raw_results_final.items() if not k.startswith("literature::")} if is_report
+            else raw_results_final
+        )
+        display_summary = _ensure_tool_result_coverage_summary(display_summary, coverage_results, effective_query)
         if include_stream_metadata:
             clarification_options = clarification_options_from_llm
             rich_message = _inlineize_source_blockquotes(rich_message)
             rich_message = _strip_invalid_source_citations(rich_message, tools_used_final)
             rich_message = _ensure_inline_source_citations(rich_message, tools_used_final)
             tool_sources = _build_tool_sources(raw_results_final)
+        if repeat_plan:
+            # A repeat is run without the model: the combined table, then the usual sections
+            rich_message = f"{repeat_combined_table(repeat_plan, raw_results_final)}\n\n{rich_message.strip()}".strip()
+        if investigated:
+            # The report is built from the ratings, so the written summary cannot change what it shows
+            rich_message = f"{investigation.report_markdown(investigated)}\n\n{rich_message.strip()}".strip()
+        if checked:
+            report = literature_check.report_markdown(checked["result"], checked["papers"])
+            rich_message = f"{report}\n\n{rich_message.strip()}".strip()
 
         is_literature_only = bool(tools_used_final) and all(
             t.startswith("literature::") for t in tools_used_final
@@ -4538,10 +4816,10 @@ DIRECT RESPONSE RULES:
             for key, v in raw_results_final.items()
         ]
         results_with_data = sum(1 for status in result_data_statuses if status == "ok")
-        no_data_only = bool(raw_results_final) and results_with_data == 0
+        no_data_only = bool(raw_results_final) and results_with_data == 0 and not investigated and not checked
 
         # Confidence: measure how much data the tools actually returned
-        if clarification_options_from_llm:
+        if asks_clarification:
             confidence = "clarification"
         elif is_general_knowledge:
             confidence = "general_knowledge"
@@ -4573,6 +4851,39 @@ DIRECT RESPONSE RULES:
             and display_summary.strip()
             and rich_message.strip() != display_summary.strip()
         )
+        # The written summary comes from a separate model call that does not know about the cap,
+        # so the app states it whenever a per-gene tool got only part of the user's list
+        list_genes = final_state.get("gene_list") or []
+        capped_list = list_genes[:_GENE_LIST_PER_GENE_LIMIT]
+        if len(list_genes) > _GENE_LIST_PER_GENE_LIMIT and any(
+            isinstance(v, dict) and (v.get("_args") or {}).get("proteins") == capped_list
+            for v in raw_results_final.values()
+        ):
+            cap_note = f"_Per-gene results cover the first {len(capped_list)} of the {len(list_genes)} genes in your list._"
+            if show_summary:
+                display_summary = f"{display_summary}\n\n{cap_note}"
+            else:
+                rich_message = f"{cap_note}\n\n{rich_message}"
+
+        # The summary is the model's own wording; the rest of the message is built from tool output.
+        # It was written from the results as prepared for it, whose values can differ from the raw ones.
+        prepared = self._parent._compact_results_for_llm(raw_results_final) if self._parent is not None else ""
+        if investigated:
+            prepared = f"{prepared}\n{investigation.ratings_text(investigated)}"
+        if checked:
+            prepared = f"{prepared}\n{literature_check.report_text(checked['result'])}"
+        number_check = None
+        if show_summary:
+            number_check = check_numbers(display_summary, raw_results_final, model_input=prepared)
+        elif raw_results_final and not repeat_plan and not no_data_only and rich_message.strip():
+            # Answers with literature have no separate summary: the agent wrote the message itself,
+            # from the tool results as compacted for it, so its numbers are checked there
+            number_check = check_numbers(
+                rich_message, raw_results_final, model_input=f"{prepared}\n{agent_view_of_results(raw_results_final)}",
+            )
+            if number_check:
+                number_check["target"] = "message"
+
         input_tokens = usage_tracker.get("input_tokens", 0)
         output_tokens = usage_tracker.get("output_tokens", 0)
         model_name = usage_tracker.get("model") or settings.DEFAULT_LLM_MODEL
@@ -4592,6 +4903,9 @@ DIRECT RESPONSE RULES:
             "no_collapse": is_literature_only,
             "is_general_knowledge": is_general_knowledge,
             "confidence": confidence,
+            "number_check": number_check,
+            # Sent with live answers too, so an answer can be repeated or exported without a reload
+            "tool_calls": tool_calls_from_raw_results(raw_results_final),
             "execution_trace": execution_trace,
             "_input_tokens": input_tokens,
             "_output_tokens": output_tokens,
@@ -4600,6 +4914,23 @@ DIRECT RESPONSE RULES:
         if include_stream_metadata:
             formatted_response["clarification_options"] = clarification_options
             formatted_response["tool_sources"] = tool_sources
+        if investigated:
+            # Lets the app describe the rating rules in exports and leave out "Repeat for other genes"
+            formatted_response["investigation"] = {k: investigated[k] for k in ("gene", "cancer", "question", "verdict")}
+            formatted_response["literature_offer"] = literature_check.request_text(investigated["gene"], investigated["cancer"])
+        elif checked:
+            formatted_response["literature_check"] = {
+                "gene": checked["result"]["gene"], "cancer": checked["result"]["cancer"],
+                "papers": checked["papers"], "counts": checked["result"]["counts"],
+            }
+        elif results_with_data and not repeat_plan and not is_report and not asks_clarification:
+            genes = [g for g in _extract_query_genes(query) if g in _VALID_GENES]
+            offer = investigation.offer_request(query, genes)
+            if offer:
+                formatted_response["investigation_offer"] = offer
+            literature_offer = literature_check.offer_request(query, genes)
+            if literature_offer:
+                formatted_response["literature_offer"] = literature_offer
 
         pending_offer = _extract_pending_offer_from_response(formatted_response)
         if pending_offer:
@@ -4609,6 +4940,165 @@ DIRECT RESPONSE RULES:
 
         return formatted_response
 
+    async def _run_direct_tool_calls(
+        self,
+        calls: List[tuple[str, Dict[str, Any]]],
+        *,
+        genes: List[str],
+        workflow: str,
+        log_prefix: str,
+        max_parallel: int = 8,
+    ) -> AgentState:
+        """Run tool calls without the model, in parallel, and return them as a finished agent state.
+
+        The state has no model message, so the response builder lays out the plots and tables from
+        these results (and writes the summary, unless the workflow skips it) as it does for any answer.
+        """
+        available_tools = self.mcp_aggregator.list_tools()
+        calls = [(tool_id, args) for tool_id, args in calls if tool_id in available_tools]
+        # TCGA calls also wait for one of the aggregator's shared TCGA slots
+        limit = asyncio.Semaphore(max_parallel)
+
+        async def _run(tool_id: str, args: Dict[str, Any]) -> tuple[str, Dict[str, Any], Any, int]:
+            async with limit:
+                tool_started = time.perf_counter()
+                try:
+                    raw = await self.mcp_aggregator.call_tool(tool_id, args)
+                except Exception as exc:
+                    logger.warning("%s Call %s failed: %s", log_prefix, tool_id, exc)
+                    raw = {"error": str(exc)}
+                return tool_id, args, raw, int((time.perf_counter() - tool_started) * 1000)
+
+        def _as_dict(raw: Any) -> Dict[str, Any]:
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except Exception:
+                    raw = {"raw": raw}
+            return raw if isinstance(raw, dict) else {"raw": raw}
+
+        def _failed(raw: Any) -> bool:
+            result = _as_dict(raw)
+            return bool(result.get("error")) or result.get("status") == "error"
+
+        started = time.perf_counter()
+        outcomes = list(await asyncio.gather(*(_run(tool_id, args) for tool_id, args in calls)))
+        # Under load the services sometimes fail a call that works on its own ("read of closed
+        # file", HTTP 500), so failed calls get one more try, one at a time
+        for i, (tool_id, args, raw, _) in enumerate(outcomes):
+            if _failed(raw):
+                outcomes[i] = await _run(tool_id, args)
+        tool_results: Dict[str, Any] = {}
+        call_counts: Dict[str, int] = {}
+        trace_metrics: List[Dict[str, Any]] = []
+        for tool_id, args, raw, latency_ms in outcomes:
+            result_dict = _as_dict(raw)
+            data_status = _classify_tool_result_payload(tool_id.replace("::", "__"), result_dict)
+            count = call_counts.get(tool_id, 0)
+            call_counts[tool_id] = count + 1
+            gene = args.get("protein") or args.get("gene")
+            tool_results[f"{tool_id}#{count}"] = {"_gene": gene, "_args": args, "_result": result_dict, "_data_status": data_status}
+            trace_metrics.append({"tool": tool_id, "latency_ms": latency_ms, "status": data_status})
+
+        return {
+            "messages": [],
+            "tool_results": tool_results,
+            "active_gene": genes[0] if genes else None,
+            "steps": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_input_tokens": 0,
+            "execution_trace": [{
+                "node": "tools", "step": 0, "latency_ms": int((time.perf_counter() - started) * 1000), "tool_calls": trace_metrics,
+            }],
+            "requested_genes": list(genes),
+            "requested_identifiers": list(genes),
+            "allow_active_gene_reference": False,
+            "tool_scope": "full",
+            "workflow": workflow,
+            "query_plan": None,
+            "gene_list": [],
+        }
+
+    async def _written_summary(self, prompt: str, usage_tracker: Dict[str, Any], log_prefix: str) -> str:
+        """An investigation's or literature check's written summary, from ratings or verdicts the model may not change."""
+        if self._parent is None or not self._parent.llm or settings.MOCK_LLM:
+            return ""
+        from langchain_core.messages import HumanMessage, SystemMessage
+        from services.mcp_orchestrator import _normalize_summary_text
+
+        try:
+            text = await self._parent._invoke_llm_tracked(
+                [
+                    SystemMessage(content=(
+                        "You are a Senior Multi-Omics Bioinformatics Analyst. Write precisely and plainly. "
+                        "The ratings and verdicts you are given are final: report them, never change them."
+                    )),
+                    HumanMessage(content=prompt),
+                ],
+                usage_tracker=usage_tracker,
+            )
+        except Exception as exc:
+            logger.warning("%s Summary failed: %s", log_prefix, exc)
+            return ""
+        return _normalize_summary_text(text)
+
+    async def _run_investigation(self, request: Dict[str, Any], *, log_prefix: str) -> AgentState:
+        """Run an investigation's analyses at once and attach its rated evidence to the finished state."""
+        gene, cancer, question = request["gene"], request["cancer"], request["question"]
+        state = await self._run_direct_tool_calls(
+            investigation.investigation_calls(gene, cancer, question), genes=[gene],
+            workflow="investigation", log_prefix=log_prefix,
+        )
+        state["investigation"] = investigation.rate(
+            investigation.extract_evidence(gene, cancer, question, state["tool_results"])
+        )
+        return state
+
+    async def _run_literature_check(self, request: Dict[str, Any], *, log_prefix: str) -> AgentState:
+        """Search PubMed and run the data analyses at once, then extract the papers' claims and compare them."""
+        from langchain_core.messages import HumanMessage
+
+        gene, cancer = request["gene"], request["cancer"]
+        state = await self._run_direct_tool_calls(
+            literature_check.literature_calls(gene, cancer) + literature_check.data_calls(gene, cancer),
+            genes=[gene], workflow="literature_check", log_prefix=log_prefix,
+        )
+        found = next((v.get("_result") for k, v in state["tool_results"].items()
+                      if k.startswith("literature::search_pubmed_articles")), None)
+        articles = (found or {}).get("articles") or []
+        usage = {"input_tokens": 0, "output_tokens": 0}
+        failed_reads = []
+
+        async def ask(prompt: str) -> str:
+            # One failed call loses one abstract's claims (or one claim), not the whole check
+            try:
+                return await self._parent._invoke_llm_tracked([HumanMessage(content=prompt)], usage_tracker=usage)
+            except Exception as exc:
+                failed_reads.append(exc)
+                logger.warning("%s Model call failed: %s", log_prefix, exc)
+                return ""
+
+        claims = []
+        if articles and self._parent is not None and self._parent.llm and not settings.MOCK_LLM:
+            claims = await literature_check.extract_claims(gene, cancer, articles, ask)
+        result = literature_check.compare_claims(claims, gene, cancer, state["tool_results"])
+        result.pop("evidence", None)
+        # A search that did not run or failed is said so, not shown as zero papers
+        result["search_failed"] = not isinstance(found, dict) or "error" in found
+        result["failed_reads"] = len(failed_reads)
+        state["literature_check"] = {"result": result, "papers": len(articles)}
+        # The extraction's model use counts toward the answer, as the agent's would
+        state["input_tokens"] = int(state.get("input_tokens") or 0) + usage["input_tokens"]
+        state["output_tokens"] = int(state.get("output_tokens") or 0) + usage["output_tokens"]
+        return state
+
+    async def _run_gene_report_tools(self, gene: str, *, log_prefix: str) -> AgentState:
+        """Run a gene report's analyses at once and return them as a finished agent state."""
+        return await self._run_direct_tool_calls(
+            _gene_report_calls(gene), genes=[gene], workflow="gene_report", log_prefix=log_prefix,
+        )
+
     # ── Main entry point ───────────────────────────────────────────────────────
 
     async def process_query(
@@ -4617,66 +5107,88 @@ DIRECT RESPONSE RULES:
         user_id: str,
         session_id: Optional[str] = None,
         client_ip: Optional[str] = None,
+        gene_list: Optional[Dict[str, Any]] = None,
+        repeat: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Process a user query using the LangGraph agent.
+        Process a user query and return the whole response at once.
 
-        Matches the MCPOrchestrator.process_query return schema.
+        Runs the streaming path and returns its final event, so gene reports, repeats, investigations,
+        literature checks and gene lists work here too. Matches the MCPOrchestrator.process_query return schema.
         """
-        try:
-            logger.info(f"[LangGraph] Processing query: {query}")
+        final: Dict[str, Any] = {"success": False, "message": "No output generated.", "query": query}
+        async for event in self.process_query_stream(
+            query, user_id, session_id, client_ip=client_ip, gene_list=gene_list, repeat=repeat, typewriter=False,
+        ):
+            payload = json.loads(event[len("data: "):])
+            if payload.get("type") == "final":
+                final = payload["content"]
+        return final
 
-            session, effective_query, active_gene, initial_state, query_plan, graph = await self._prepare_execution_context(
-                query,
-                user_id,
-                session_id,
-                client_ip,
-                log_prefix="[LangGraph]",
-            )
+    async def _stream_formatted_response(
+        self,
+        *,
+        query: str,
+        effective_query: str,
+        session: Dict[str, Any],
+        active_gene: str,
+        final_state: AgentState,
+        log_prefix: str,
+        expand_details: bool = False,
+        typewriter: bool = True,
+    ) -> AsyncGenerator[str, None]:
+        """Format the final state, stream its message and summary, save the turn, and send the final event.
 
-            # Planner requested clarification — no graph execution needed
-            if initial_state is None:
-                formatted_response = self._build_clarification_response(query, session, query_plan)
-                turn_id = await self._save_query(session, query, formatted_response)
-                return {**formatted_response, "session_id": session["id"], "turn_id": turn_id}
+        typewriter=False drops the pause between text chunks, for callers that only want the final event.
+        """
+        yield f"data: {json.dumps({'type': 'status', 'content': 'Formatting response...'})}\n\n"
+        formatted_response = await self._build_response_from_final_state(
+            query=query,
+            effective_query=effective_query,
+            session=session,
+            active_gene=active_gene,
+            final_state=final_state,
+            log_prefix=log_prefix,
+            include_stream_metadata=True,
+        )
+        if expand_details:
+            # A gene report is read section by section, so its plots and tables are shown open
+            formatted_response["no_collapse"] = True
 
-            if not graph:
-                return {
-                    "success": False,
-                    "message": "LangGraph not available (no LLM configured).",
-                    "query": query,
-                    "session_id": session["id"],
-                }
+        # Stream the final formatted message content (rich_message).
+        # This always matches what ends up in the final event, so the user
+        # never sees a jarring replacement after streaming completes.
+        # Use 30 ms between chunks so the typewriter effect is clearly
+        # visible (≈ 1–3 s for a typical response).
+        rich_text = (formatted_response.get("message") or "").strip()
+        if rich_text:
+            yield f"data: {json.dumps({'type': 'status', 'content': 'Drafting final analysis...'})}\n\n"
+            rich_chunks = _iter_stream_chunks(rich_text)
+            for idx, text_chunk in enumerate(rich_chunks):
+                yield f"data: {json.dumps({'type': 'text_delta', 'content': text_chunk})}\n\n"
+                if typewriter and idx < len(rich_chunks) - 1:
+                    await asyncio.sleep(0.030)
 
-            # Run the LangGraph agent
-            logger.info("[LangGraph] Starting agent graph execution...")
-            final_state = await graph.ainvoke(initial_state)
-            formatted_response = await self._build_response_from_final_state(
-                query=query,
-                effective_query=effective_query,
-                session=session,
-                active_gene=active_gene,
-                final_state=final_state,
-                log_prefix="[LangGraph]",
-                include_stream_metadata=True,
-            )
+        # Stream the summary separately so it populates the summary box
+        # incrementally without conflicting with the main message content.
+        display_summary = (formatted_response.get("summary") or "").strip()
+        if display_summary:
+            yield f"data: {json.dumps({'type': 'status', 'content': 'Generating summary...'})}\n\n"
+            summary_chunks = _iter_stream_chunks(display_summary)
+            for idx, chunk in enumerate(summary_chunks):
+                yield f"data: {json.dumps({'type': 'summary_delta', 'content': chunk})}\n\n"
+                if typewriter and idx < len(summary_chunks) - 1:
+                    await asyncio.sleep(0.030)
 
-            # Persist to DB (or memory in standalone mode)
-            turn_id = await self._save_query(session, query, formatted_response)
+        turn_id = await self._save_query(session, query, formatted_response)
 
-            return {
-                **formatted_response,
-                "session_id": session["id"],
-                "turn_id": turn_id,
-            }
+        payload = {
+            **formatted_response,
+            "session_id": session["id"],
+            "turn_id": turn_id,
+        }
 
-        except Exception as e:
-            logger.error(f"[LangGraph] Error processing query: {e}", exc_info=True)
-            return {
-                "success": False,
-                "message": f"Error processing query: {str(e)}",
-                "query": query,
-            }
+        yield f"data: {json.dumps({'type': 'final', 'content': payload})}\n\n"
 
     async def process_query_stream(
         self,
@@ -4684,6 +5196,9 @@ DIRECT RESPONSE RULES:
         user_id: str,
         session_id: Optional[str] = None,
         client_ip: Optional[str] = None,
+        gene_list: Optional[Dict[str, Any]] = None,
+        repeat: Optional[Dict[str, Any]] = None,
+        typewriter: bool = True,
     ) -> AsyncGenerator[str, None]:
         """
         Process a query and yield execution status chunks for Server-Sent Events (SSE).
@@ -4696,12 +5211,139 @@ DIRECT RESPONSE RULES:
             logger.info(f"[LangGraph Stream] Processing query: {query}")
             yield f"data: {json.dumps({'type': 'status', 'content': 'Initializing session...'})}\n\n"
 
+            if repeat:
+                # Repeat an earlier answer's analyses for other genes, without the model. The genes come
+                # from the browser, so they are checked again here.
+                genes = list(dict.fromkeys(
+                    str(g).strip().upper() for g in repeat.get("genes") or [] if str(g).strip().upper() in _VALID_GENES
+                ))[:MAX_REPEAT_GENES]
+                plan = plan_repeat(list(repeat.get("tool_calls") or []), genes)
+                session = await self._get_session(session_id, user_id, client_ip=client_ip)
+                if not genes or not plan["steps"] or len(plan["calls"]) > MAX_REPEAT_CALLS:
+                    message = (
+                        "None of the genes could be used for a repeat." if not genes
+                        else "None of this answer's analyses are about a single gene, so there is nothing to repeat."
+                        if not plan["steps"]
+                        else f"This repeat would run {len(plan['calls'])} analyses; the limit is {MAX_REPEAT_CALLS}. "
+                             "Choose fewer genes."
+                    )
+                    yield f"data: {json.dumps({'type': 'final', 'content': {'success': True, 'message': message, 'query': query, 'session_id': session['id']}})}\n\n"
+                    return
+                ctx = session.setdefault("context", {})
+                if not ctx.get("session_goal"):
+                    ctx["session_goal"] = query.strip()[:200]
+                steps = f"{len(plan['steps'])} {'analysis' if len(plan['steps']) == 1 else 'analyses'}"
+                status = f"Repeating {steps} for {len(genes)} {'gene' if len(genes) == 1 else 'genes'}..."
+                yield f"data: {json.dumps({'type': 'status', 'content': status})}\n\n"
+                final_state = await self._run_direct_tool_calls(
+                    plan["calls"], genes=genes, workflow="repeat", log_prefix="[Repeat]", max_parallel=6,
+                )
+                final_state["repeat_plan"] = plan
+                async for chunk in self._stream_formatted_response(
+                    query=query,
+                    effective_query=query,
+                    session=session,
+                    active_gene=ctx.get("active_gene", "unknown"),
+                    final_state=final_state,
+                    log_prefix="[Repeat]",
+                    expand_details=True,
+                    typewriter=typewriter,
+                ):
+                    yield chunk
+                return
+
+            report_gene = _parse_gene_report_request(query)
+            if report_gene:
+                session = await self._get_session(session_id, user_id, client_ip=client_ip)
+                ctx = session.setdefault("context", {})
+                if not ctx.get("session_goal"):
+                    ctx["session_goal"] = query.strip()[:200]
+                yield f"data: {json.dumps({'type': 'status', 'content': f'Running the gene report analyses for {report_gene}...'})}\n\n"
+                final_state = await self._run_gene_report_tools(report_gene, log_prefix="[Gene report]")
+                async for chunk in self._stream_formatted_response(
+                    query=query,
+                    effective_query=_gene_report_summary_query(report_gene),
+                    session=session,
+                    active_gene=ctx.get("active_gene", "unknown"),
+                    final_state=final_state,
+                    log_prefix="[Gene report]",
+                    expand_details=True,
+                    typewriter=typewriter,
+                ):
+                    yield chunk
+                return
+
+            request = investigation.parse_request(query)
+            if request and request["gene"] in _VALID_GENES:
+                session = await self._get_session(session_id, user_id, client_ip=client_ip)
+                ctx = session.setdefault("context", {})
+                if not ctx.get("session_goal"):
+                    ctx["session_goal"] = query.strip()[:200]
+                if request["cancer"] is None:
+                    plan = QueryPlan(
+                        needs_clarification=True, intent="investigation", approach="",
+                        clarification_question=investigation.unsupported_cancer_message(request["gene"], request["question"]),
+                    )
+                    response = self._build_clarification_response(query, session, plan)
+                    turn_id = await self._save_query(session, query, response)
+                    payload = {**response, "session_id": session["id"], "turn_id": turn_id}
+                    yield f"data: {json.dumps({'type': 'final', 'content': payload})}\n\n"
+                    return
+                status = f"Running the investigation analyses for {request['gene']} in {request['cancer']}..."
+                yield f"data: {json.dumps({'type': 'status', 'content': status})}\n\n"
+                final_state = await self._run_investigation(request, log_prefix="[Investigation]")
+                async for chunk in self._stream_formatted_response(
+                    query=query,
+                    effective_query=f"{request['gene']} in {request['cancer']}",
+                    session=session,
+                    active_gene=ctx.get("active_gene", "unknown"),
+                    final_state=final_state,
+                    log_prefix="[Investigation]",
+                    expand_details=True,  # the report itself is in the message, so it is shown open
+                    typewriter=typewriter,
+                ):
+                    yield chunk
+                return
+
+            request = literature_check.parse_request(query)
+            if request and request["gene"] in _VALID_GENES:
+                session = await self._get_session(session_id, user_id, client_ip=client_ip)
+                ctx = session.setdefault("context", {})
+                if not ctx.get("session_goal"):
+                    ctx["session_goal"] = query.strip()[:200]
+                if request["cancer"] is None:
+                    plan = QueryPlan(
+                        needs_clarification=True, intent="literature_check", approach="",
+                        clarification_question=literature_check.unsupported_cancer_message(request["gene"], request["mentioned"]),
+                    )
+                    response = self._build_clarification_response(query, session, plan)
+                    turn_id = await self._save_query(session, query, response)
+                    payload = {**response, "session_id": session["id"], "turn_id": turn_id}
+                    yield f"data: {json.dumps({'type': 'final', 'content': payload})}\n\n"
+                    return
+                status = f"Reading the literature on {request['gene']} in {request['cancer']} and running the analyses..."
+                yield f"data: {json.dumps({'type': 'status', 'content': status})}\n\n"
+                final_state = await self._run_literature_check(request, log_prefix="[Literature check]")
+                async for chunk in self._stream_formatted_response(
+                    query=query,
+                    effective_query=f"{request['gene']} in {request['cancer']}",
+                    session=session,
+                    active_gene=ctx.get("active_gene", "unknown"),
+                    final_state=final_state,
+                    log_prefix="[Literature check]",
+                    expand_details=True,  # the report itself is in the message, so it is shown open
+                    typewriter=typewriter,
+                ):
+                    yield chunk
+                return
+
             session, effective_query, active_gene, initial_state, query_plan, graph = await self._prepare_execution_context(
                 query,
                 user_id,
                 session_id,
                 client_ip,
                 log_prefix="[LangGraph Stream]",
+                gene_list=gene_list,
             )
 
             # Planner requested clarification — emit final event and exit
@@ -4753,52 +5395,17 @@ DIRECT RESPONSE RULES:
                 yield f"data: {json.dumps({'type': 'final', 'content': {'success': False, 'message': 'No output generated.', 'query': query}})}\n\n"
                 return
 
-            # --- POST-PROCESSING (Same as process_query) ---
-            yield f"data: {json.dumps({'type': 'status', 'content': 'Formatting response...'})}\n\n"
-            formatted_response = await self._build_response_from_final_state(
+            # --- POST-PROCESSING ---
+            async for chunk in self._stream_formatted_response(
                 query=query,
                 effective_query=effective_query,
                 session=session,
                 active_gene=active_gene,
                 final_state=final_state,
                 log_prefix="[LangGraph Stream]",
-                include_stream_metadata=True,
-            )
-
-            # Stream the final formatted message content (rich_message).
-            # This always matches what ends up in the final event, so the user
-            # never sees a jarring replacement after streaming completes.
-            # Use 30 ms between chunks so the typewriter effect is clearly
-            # visible (≈ 1–3 s for a typical response).
-            rich_text = (formatted_response.get("message") or "").strip()
-            if rich_text:
-                yield f"data: {json.dumps({'type': 'status', 'content': 'Drafting final analysis...'})}\n\n"
-                rich_chunks = _iter_stream_chunks(rich_text)
-                for idx, text_chunk in enumerate(rich_chunks):
-                    yield f"data: {json.dumps({'type': 'text_delta', 'content': text_chunk})}\n\n"
-                    if idx < len(rich_chunks) - 1:
-                        await asyncio.sleep(0.030)
-
-            # Stream the summary separately so it populates the summary box
-            # incrementally without conflicting with the main message content.
-            display_summary = (formatted_response.get("summary") or "").strip()
-            if display_summary:
-                yield f"data: {json.dumps({'type': 'status', 'content': 'Generating summary...'})}\n\n"
-                summary_chunks = _iter_stream_chunks(display_summary)
-                for idx, chunk in enumerate(summary_chunks):
-                    yield f"data: {json.dumps({'type': 'summary_delta', 'content': chunk})}\n\n"
-                    if idx < len(summary_chunks) - 1:
-                        await asyncio.sleep(0.030)
-
-            turn_id = await self._save_query(session, query, formatted_response)
-            
-            payload = {
-                **formatted_response,
-                "session_id": session["id"],
-                "turn_id": turn_id,
-            }
-            
-            yield f"data: {json.dumps({'type': 'final', 'content': payload})}\n\n"
+                typewriter=typewriter,
+            ):
+                yield chunk
 
         except Exception as e:
             logger.error(f"[LangGraph Stream] Error: {e}", exc_info=True)

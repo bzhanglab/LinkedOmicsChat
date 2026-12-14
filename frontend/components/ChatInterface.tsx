@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useState, useRef, useEffect, useCallback, memo, useMemo, startTransition } from "react"
-import { Send, Loader2, Sparkles, Copy, Check, User, Download, Search, X, ChevronUp, ChevronDown, Share2, Pencil, ThumbsUp, ThumbsDown, AlertCircle, RefreshCw, HelpCircle } from "lucide-react"
+import { Send, Loader2, Sparkles, Copy, Check, User, Download, Search, X, ChevronUp, ChevronDown, Share2, Pencil, ThumbsUp, ThumbsDown, AlertCircle, RefreshCw, HelpCircle, Paperclip, FileText, FileBarChart, Repeat, Pill, Microscope, BookOpenCheck } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -14,7 +14,12 @@ import {
     AlertDialogHeader,
     AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
-import { chatAPI, type ChatMessage, type Paper, type AnalysisResult, type AnyVisualization, API_URL, resolveDataSources, INLINE_SOURCE_MAP } from "@/lib/api"
+import { chatAPI, toolsAPI, type ChatMessage, type ChatRequest, type CheckedNumber, type GeneListCheck, type NumberCheck, type ToolCallRecord, type Paper, type AnalysisResult, type AnyVisualization, API_URL, resolveDataSources, INLINE_SOURCE_MAP } from "@/lib/api"
+import { GeneListDialog } from "@/components/GeneListDialog"
+import { GeneReportDialog } from "@/components/GeneReportDialog"
+import { InvestigateDialog } from "@/components/InvestigateDialog"
+import { RepeatDialog } from "@/components/RepeatDialog"
+import { repeatableCalls, repeatSteps } from "@/lib/repeat"
 import { StaticPlot } from "@/components/StaticPlot"
 import { NetworkPlot } from "@/components/NetworkPlot"
 import { DrugTargetGrid } from "@/components/DrugTargetGrid"
@@ -22,7 +27,10 @@ import { TargetSearchTable } from "@/components/TargetSearchTable"
 import { PredictiveResultsTable } from "@/components/PredictiveResultsTable"
 import { TCGACisResultsTable } from "@/components/TCGACisResultsTable"
 import { useAuth } from "@/components/AuthContext"
-import { EnrichmentRenderer } from "./ToolExplorer"
+import { buildMethodsText } from "@/lib/methodsExport"
+import { buildPythonScript, type CurrentTools } from "@/lib/pythonExport"
+import { EnrichmentRenderer, TOOL_DISPLAY } from "./ToolExplorer"
+import { bareToolName, categoryForToolName } from "@/lib/toolCategories"
 import ExecutionTrace from "./ExecutionTrace"
 import axios from "axios"
 import { cn } from "@/lib/utils"
@@ -105,6 +113,8 @@ const markdownComponents = {
 
 // Strip large binary fields from visualizations before storing in React state.
 // png_b64 / svg / csv are served on-demand by StaticPlot's lazy fetch; no need to keep them in memory.
+// The question a repeat sends; its genes and steps go in the request's repeat field
+const REPEAT_PREFIX = "Repeat the analyses for "
 const STRIP_VIZ_KEYS = new Set(["png_b64", "svg", "csv", "nodes", "edges"])
 function stripVizBinary(vizs: AnyVisualization[] | undefined): AnyVisualization[] | undefined {
     if (!vizs?.length) return vizs
@@ -200,7 +210,7 @@ function resolveInlineSourceUrl(key: string, toolSources?: Record<string, string
     return fallbackUrl
 }
 
-export const AssistantMarkdown = memo(function AssistantMarkdown({ content, onCopyTable, toolSources, visualizations }: { content: string; onCopyTable?: (content: string) => void; toolSources?: Record<string, string>; visualizations?: AnyVisualization[] }) {
+export const AssistantMarkdown = memo(function AssistantMarkdown({ content, onCopyTable, toolSources, visualizations, numberCheck }: { content: string; onCopyTable?: (content: string) => void; toolSources?: Record<string, string>; visualizations?: AnyVisualization[]; numberCheck?: NumberCheck }) {
     const handleCopyTable = useCallback((tableContent: string) => {
         if (onCopyTable) {
             onCopyTable(tableContent)
@@ -237,7 +247,7 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({ content, onCo
     }, [processedContent])
 
     const geneColorMap = useMemo(() => createGeneColorMap(processedContent), [processedContent])
-    const enhancedComponents = useMemo(() => createEnhancedMarkdownComponents(handleCopyTable, geneColorMap, toolSources), [handleCopyTable, geneColorMap, toolSources])
+    const enhancedComponents = useMemo(() => createEnhancedMarkdownComponents(handleCopyTable, geneColorMap, toolSources, numberCheck), [handleCopyTable, geneColorMap, toolSources, numberCheck])
 
     const vizMap = useMemo(() => {
         const m: Record<string, AnyVisualization> = {}
@@ -293,11 +303,17 @@ const AssistantPlainText = memo(function AssistantPlainText({ content }: { conte
 // that mention partner genes (e.g. "## Immune function - HACD4").
 const TOOL_SECTION_RE = /##\s+(?:Cancer expression|Overall survival|Survival association|Cis.correlations?|Trans.correlations?|TCGA survival|Clinical trial|FunMap neighborhood)\s*[-—]\s*([A-Z][A-Z0-9]{1,9})\b/gi
 
+// A repeat answer's combined table has a row per gene; its detail sections cover only the first few genes
+const REPEAT_TABLE_RE = /## Repeated analyses:[^\n]*\n+\|[^\n]*\n\|[-|]+\n((?:\|[^\n]*(?:\n|$))+)/
+
 function extractGeneNames(markdown: string): string[] {
     if (!markdown) return []
+    const tableGenes = (markdown.match(REPEAT_TABLE_RE)?.[1] ?? "").split("\n")
+        .map(row => row.split("|")[1]?.trim() ?? "")
+        .filter(gene => /^[A-Z][A-Z0-9-]*$/.test(gene))
     const matches = Array.from(markdown.matchAll(TOOL_SECTION_RE))
     const genes = matches.map(m => m[1]).filter(Boolean)
-    return [...new Set(genes)] // unique
+    return [...new Set([...tableGenes, ...genes])] // unique
 }
 
 // Gene Badge Component
@@ -531,7 +547,52 @@ function SortableTable({ node, children, onCopyTable }: { node: any; children?: 
 }
 
 // Enhanced markdown components with copy table functionality
-function createEnhancedMarkdownComponents(onCopyTable: (content: string) => void, geneColorMap?: Map<string, number>, toolSources?: Record<string, string>) {
+function checkedNumberTitle(entry: CheckedNumber): string {
+    if (entry.status === "found" && entry.source) {
+        const tool = bareToolName(entry.source.tool)
+        // Labels repeat across data sources ("Survival association" for CPTAC and TCGA), so name the source
+        const category = categoryForToolName(tool)
+        const label = tool ? `${category ? `${category} ` : ""}${(TOOL_DISPLAY[tool]?.label ?? tool).toLowerCase()}` : ""
+        const where = [label, entry.source.path].filter(Boolean).join(" › ")
+        return `Found in the tool results. ${where}: ${entry.source.value}`
+    }
+    if (entry.status === "not_found") {
+        return "Not found in the tool results. It may be rounded differently, worked out by the model, or wrong, so check it before using it."
+    }
+    return entry.kind === "threshold"
+        ? "Not checked: a threshold, such as p < 0.05, rather than a result."
+        : "Not checked: a count or share the model worked out, which no tool returns."
+}
+
+/** A number in the written summary, marked by what the number check found. */
+function CheckedNumberMark({ entry, children }: { entry: CheckedNumber; children: React.ReactNode }) {
+    const style = entry.status === "not_found"
+        ? "rounded-sm bg-amber-100 dark:bg-amber-900/40 border-b border-amber-500 px-0.5"
+        : entry.status === "found"
+        ? "border-b border-dotted border-teal-500/70"
+        : ""
+    return <span className={cn("cursor-help", style)} title={checkedNumberTitle(entry)}>{children}</span>
+}
+
+/** One line under the summary: how many of its numbers were found in the tool results. */
+function NumberCheckLine({ check }: { check: NumberCheck }) {
+    const { found, not_found: notFound, not_checked: notChecked } = check.counts
+    return (
+        <div
+            className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground"
+            title={`Each number in the ${check.target === "message" ? "answer" : "summary"} was looked up in this answer's tool results. Hover over a number to see where it came from.`}
+        >
+            <span className="font-medium">Number check</span>
+            <span className="inline-flex items-center gap-1.5"><span className="inline-block w-4 border-b border-dotted border-teal-500" />{found} found in the tool results</span>
+            {notFound > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-400"><span className="inline-block w-4 border-b-2 border-amber-500" />{notFound} not found</span>
+            )}
+            {notChecked > 0 && <span>{notChecked} not checked (counts and thresholds)</span>}
+        </div>
+    )
+}
+
+function createEnhancedMarkdownComponents(onCopyTable: (content: string) => void, geneColorMap?: Map<string, number>, toolSources?: Record<string, string>, numberCheck?: NumberCheck) {
     return {
         img: ({ node, ...props }: any) => {
             return (
@@ -585,6 +646,10 @@ function createEnhancedMarkdownComponents(onCopyTable: (content: string) => void
             return <blockquote {...props}>{children}</blockquote>
         },
         a: ({ href, children, ...props }: any) => {
+            if (href?.startsWith("#num:")) {
+                const entry = numberCheck?.numbers[Number(href.slice("#num:".length))]
+                return entry ? <CheckedNumberMark entry={entry}>{children}</CheckedNumberMark> : <>{children}</>
+            }
             if (href?.startsWith("#source:")) {
                 const key = href.replace("#source:", "")
                 const src = INLINE_SOURCE_MAP[key]
@@ -732,6 +797,8 @@ const MessagesPane = memo(function MessagesPane({
     onRequestResubmitEdit,
     isEditingBusy,
     onSend,
+    onRetry,
+    onRepeat,
     lastUserQuery,
     streamStatus,
     searchTerm,
@@ -760,6 +827,8 @@ const MessagesPane = memo(function MessagesPane({
     onRequestResubmitEdit: () => void
     isEditingBusy: boolean
     onSend: (text: string) => void
+    onRetry: () => void
+    onRepeat?: (message: ChatMessage) => void
     lastUserQuery: string
     streamStatus: string | null
     searchTerm: string
@@ -813,10 +882,12 @@ const MessagesPane = memo(function MessagesPane({
                         message.role === "user" &&
                         message.turnId != null &&
                         message.turnId === editingTurnId
+                    // A repeat's question is a description; its genes and steps came from the dialog
                     const canEditMessage =
                         message.role === "user" &&
                         !isGuest &&
-                        message.turnId != null
+                        message.turnId != null &&
+                        !message.content.startsWith(REPEAT_PREFIX)
                     const userBubbleWrapperClass = message.role === "user"
                         ? isEditingUserMessage
                             ? "flex min-w-0 w-full max-w-[min(44rem,calc(100%-3rem))] self-end flex-col items-end gap-2"
@@ -869,7 +940,7 @@ const MessagesPane = memo(function MessagesPane({
                                             </div>
                                             <button
                                                 type="button"
-                                                onClick={() => onSend(lastUserQuery)}
+                                                onClick={onRetry}
                                                 disabled={isLoading || !lastUserQuery}
                                                 className="mt-3 flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md bg-red-100 dark:bg-red-900/40 hover:bg-red-200 dark:hover:bg-red-900/70 text-red-800 dark:text-red-300 border border-red-200 dark:border-red-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                             >
@@ -918,8 +989,12 @@ const MessagesPane = memo(function MessagesPane({
                                             {message.role === "assistant" && message.summary && message.summary.trim().length > 0 && message.summary !== message.content && (
                                                 <div className="mb-4 pb-4 border-b border-border">
                                                     <div className="rounded-md border border-border bg-muted/40 p-3">
-                                                        <AssistantMarkdown content={message.summary} />
+                                                        <AssistantMarkdown
+                                                            content={(message.numberCheck?.target !== "message" && message.numberCheck?.marked) || message.summary}
+                                                            numberCheck={message.numberCheck?.target !== "message" ? message.numberCheck : undefined}
+                                                        />
                                                     </div>
+                                                    {message.numberCheck && message.numberCheck.target !== "message" && <NumberCheckLine check={message.numberCheck} />}
                                                 </div>
                                             )}
 
@@ -967,6 +1042,12 @@ const MessagesPane = memo(function MessagesPane({
                                                             }
                                                         }
 
+                                                        // Answers with literature have no separate summary, so their number check
+                                                        // marks the message itself; not for a preview, or when a data block was taken out
+                                                        const messageCheck =
+                                                            message.numberCheck?.target === "message" && !hasSeparateSummary && !isPreviewOnly && sanitizedContent === content
+                                                                ? message.numberCheck
+                                                                : undefined
                                                         const { remainingVisualizations, counts } = getSupportingDataArtifacts(
                                                             content,
                                                             message.visualizations
@@ -1051,7 +1132,8 @@ const MessagesPane = memo(function MessagesPane({
                                                                         </div>
                                                                     )}
                                                                     {/* Render markdown content (JSON block stripped when shown via EnrichmentRenderer) */}
-                                                                    <AssistantMarkdown content={sanitizedContent} toolSources={message.toolSources} visualizations={message.visualizations} />
+                                                                    <AssistantMarkdown content={messageCheck?.marked ?? sanitizedContent} toolSources={message.toolSources} visualizations={message.visualizations} numberCheck={messageCheck} />
+                                                                    {messageCheck && <NumberCheckLine check={messageCheck} />}
                                                                     {renderAdditionalVisualizations()}
                                                                 </div>
                                                             )
@@ -1231,6 +1313,12 @@ const MessagesPane = memo(function MessagesPane({
                                         </CardContent>
                                     </Card>
                                     )}
+                                    {message.role === "user" && message.attachedGeneList && (
+                                        <div className="flex items-center gap-1 mt-1 text-xs text-muted-foreground">
+                                            <FileText className="w-3 h-3" />
+                                            With {message.attachedGeneList}
+                                        </div>
+                                    )}
                                     {message.role === "user" && !isEditingUserMessage && (
                                         <div className={cn("flex items-center gap-1 mt-1 transition-opacity duration-150 opacity-60 md:opacity-0 md:pointer-events-none", hoveredIndex === index ? "md:opacity-100 md:pointer-events-auto" : "")}>
                                             <Button
@@ -1276,6 +1364,39 @@ const MessagesPane = memo(function MessagesPane({
                                                     <Copy className="w-3.5 h-3.5" />
                                                 )}
                                             </button>
+                                            {onRepeat && !isLoading && !message.investigation && !message.literatureCheck && repeatableCalls(message.toolCalls).length > 0 && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => onRepeat(message)}
+                                                    className="flex items-center gap-1 px-1.5 py-1 rounded-md text-xs text-muted-foreground hover:text-foreground hover:bg-muted"
+                                                    title="Run this answer's analyses again for other genes"
+                                                >
+                                                    <Repeat className="w-3.5 h-3.5" />
+                                                    Repeat for other genes
+                                                </button>
+                                            )}
+                                            {message.investigationOffer && !isLoading && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => onSend(message.investigationOffer!)}
+                                                    className="flex items-center gap-1 px-1.5 py-1 rounded-md text-xs text-muted-foreground hover:text-foreground hover:bg-muted"
+                                                    title={`${message.investigationOffer}: every analysis for this question, with the evidence rated`}
+                                                >
+                                                    <Microscope className="w-3.5 h-3.5" />
+                                                    Investigate fully
+                                                </button>
+                                            )}
+                                            {message.literatureOffer && !isLoading && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => onSend(message.literatureOffer!)}
+                                                    className="flex items-center gap-1 px-1.5 py-1 rounded-md text-xs text-muted-foreground hover:text-foreground hover:bg-muted"
+                                                    title={`${message.literatureOffer}: published findings set beside CPTAC and TCGA`}
+                                                >
+                                                    <BookOpenCheck className="w-3.5 h-3.5" />
+                                                    Check the literature
+                                                </button>
+                                            )}
                                         </div>
                                     )}
                                 </div>
@@ -1453,6 +1574,12 @@ function mapHistoryItemToMessages(item: { id: number; query: string; response: a
             toolsUsed: typeof resp === "string" ? undefined : (resp?.tools_used?.length ? resp.tools_used : undefined),
             visualizations: typeof resp === "string" ? undefined : stripVizBinary(resp?.visualizations?.length ? resp.visualizations as AnyVisualization[] : undefined),
             executionTrace: typeof resp === "string" ? undefined : (resp?.execution_trace?.length ? resp.execution_trace : undefined),
+            toolCalls: typeof resp === "string" ? undefined : (resp?.tool_calls?.length ? resp.tool_calls : undefined),
+            numberCheck: typeof resp === "string" ? undefined : (resp?.number_check || undefined),
+            investigation: typeof resp === "string" ? undefined : (resp?.investigation || undefined),
+            investigationOffer: typeof resp === "string" ? undefined : (resp?.investigation_offer || undefined),
+            literatureCheck: typeof resp === "string" ? undefined : (resp?.literature_check || undefined),
+            literatureOffer: typeof resp === "string" ? undefined : (resp?.literature_offer || undefined),
         },
     ]
 }
@@ -1999,6 +2126,30 @@ async function downloadSessionExport(messages: ChatMessage[]) {
     URL.revokeObjectURL(url)
 }
 
+function saveTextFile(text: string, extension: string, mimeType: string) {
+    const now = new Date()
+    const date = now.toISOString().slice(0, 10)
+    const time = now.toTimeString().slice(0, 8).replace(/:/g, "-")
+    const blob = new Blob([text], { type: `${mimeType};charset=utf-8` })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `linkedomicschat-session-${date}-${time}.${extension}`
+    a.click()
+    URL.revokeObjectURL(url)
+}
+
+async function downloadPythonScript(messages: ChatMessage[]) {
+    // The current tool list lets the script skip calls to tools renamed or changed since the chat
+    const currentTools = await toolsAPI.list().then((data) => data.tools as CurrentTools).catch(() => undefined)
+    const script = buildPythonScript(messages, `${API_URL || window.location.origin}/api/v1/tools/execute`, new Date(), currentTools)
+    saveTextFile(script, "py", "text/x-python")
+}
+
+function downloadMethodsText(messages: ChatMessage[]) {
+    saveTextFile(buildMethodsText(messages, window.location.origin), "txt", "text/plain")
+}
+
 const ShareSessionControl = memo(function ShareSessionControl({
     sessionId,
     isGuest,
@@ -2152,39 +2303,95 @@ const ShareSessionControl = memo(function ShareSessionControl({
     )
 })
 
+type ExportFormat = "html" | "python" | "methods"
+
+const EXPORT_FORMATS: { format: ExportFormat; label: string; description: string }[] = [
+    { format: "html", label: "Web page", description: "The whole chat with its plots and tables, as an HTML file to open in a browser." },
+    { format: "python", label: "Python script", description: "Re-runs this chat's analyses with the same inputs through the LinkedOmicsChat API." },
+    { format: "methods", label: "Methods text", description: "A methods paragraph and reference list for this chat's analyses, to paste into a paper." },
+]
+
 const ExportSessionControl = memo(function ExportSessionControl({
     sessionId,
 }: {
     sessionId: string | null
 }) {
-    const [isExporting, setIsExporting] = useState(false)
+    const [dialogOpen, setDialogOpen] = useState(false)
+    const [exporting, setExporting] = useState<ExportFormat | null>(null)
+    const [exportError, setExportError] = useState<string | null>(null)
 
-    const handleExport = useCallback(async () => {
-        if (!sessionId || isExporting) return
+    const handleExport = useCallback(async (format: ExportFormat) => {
+        if (!sessionId || exporting) return
         try {
-            setIsExporting(true)
+            setExporting(format)
+            setExportError(null)
             const messages = await fetchExportMessages(sessionId)
-            await downloadSessionExport(messages)
+            if (format === "html") {
+                await downloadSessionExport(messages)
+            } else if (format === "python") {
+                await downloadPythonScript(messages)
+            } else {
+                downloadMethodsText(messages)
+            }
+            setDialogOpen(false)
         } catch (error) {
             console.error("Failed to export session:", error)
-            alert("Failed to export session.")
+            setExportError("The export failed. Try again in a moment.")
         } finally {
-            setIsExporting(false)
+            setExporting(null)
         }
-    }, [sessionId, isExporting])
+    }, [sessionId, exporting])
 
     return (
-        <Button
-            variant="outline"
-            size="sm"
-            onClick={handleExport}
-            className="gap-2"
-            title="Export session"
-            disabled={!sessionId || isExporting}
-        >
-            {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-            {isExporting ? "Exporting..." : "Export"}
-        </Button>
+        <>
+            <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                    setExportError(null)
+                    setDialogOpen(true)
+                }}
+                className="gap-2"
+                title="Export session"
+                disabled={!sessionId}
+            >
+                <Download className="w-4 h-4" />
+                Export
+            </Button>
+
+            <AlertDialog open={dialogOpen} onOpenChange={(open) => { if (!exporting) setDialogOpen(open) }}>
+                <AlertDialogContent>
+                    <AlertDialogHeader>
+                        <AlertDialogTitle>Export chat</AlertDialogTitle>
+                        <AlertDialogDescription>
+                            {exportError ?? "Choose a format to download."}
+                        </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <div className="space-y-2">
+                        {EXPORT_FORMATS.map(({ format, label, description }) => (
+                            <button
+                                key={format}
+                                type="button"
+                                onClick={() => handleExport(format)}
+                                disabled={exporting !== null}
+                                className="w-full text-left rounded-lg border border-border px-4 py-3 transition-colors hover:border-teal-500 hover:bg-teal-50/50 dark:hover:bg-teal-950/20 disabled:opacity-60"
+                            >
+                                <div className="flex items-center gap-2 text-sm font-medium">
+                                    {exporting === format && <Loader2 className="w-4 h-4 animate-spin" />}
+                                    {label}
+                                </div>
+                                <p className="text-xs text-muted-foreground mt-0.5">{description}</p>
+                            </button>
+                        ))}
+                    </div>
+                    <AlertDialogFooter>
+                        <Button variant="outline" onClick={() => setDialogOpen(false)} disabled={exporting !== null}>
+                            Close
+                        </Button>
+                    </AlertDialogFooter>
+                </AlertDialogContent>
+            </AlertDialog>
+        </>
     )
 })
 
@@ -2231,6 +2438,14 @@ export const ChatInterface = memo(function ChatInterface({
     const [input, setInput] = useState("")
     const inputRef = useRef("")
     const chatInputRef = useRef<HTMLInputElement>(null)
+    // A checked gene list, sent with every question until removed; kept in this view only
+    const [geneList, setGeneList] = useState<GeneListCheck | null>(null)
+    const [geneListDialogOpen, setGeneListDialogOpen] = useState(false)
+    const [geneReportDialogOpen, setGeneReportDialogOpen] = useState(false)
+    const [investigateDialogOpen, setInvestigateDialogOpen] = useState(false)
+    // The tool calls of the answer being repeated for other genes; the dialog is open while set
+    const [repeatCalls, setRepeatCalls] = useState<ToolCallRecord[] | null>(null)
+    const handleRepeat = useCallback((message: ChatMessage) => setRepeatCalls(repeatSteps(message.toolCalls)), [])
     const [isLoading, setIsLoading] = useState(false)
     const [streamStatus, setStreamStatus] = useState<string | null>(null)
     const [isHistoryLoading, setIsHistoryLoading] = useState(false)
@@ -2252,6 +2467,7 @@ export const ChatInterface = memo(function ChatInterface({
     const messageRefs = useRef<(HTMLDivElement | null)[]>([])
     const scrollAreaRootRef = useRef<any>(null)
     const lastUserQueryRef = useRef<string>("")
+    const lastUserExtraRef = useRef<Pick<ChatRequest, "repeat"> | undefined>(undefined)
     const historyLoadTokenRef = useRef(0)
     const adoptedSessionIdRef = useRef<string | null>(null)
     const activeSearchJumpKeyRef = useRef<string | null>(null)
@@ -2318,6 +2534,7 @@ export const ChatInterface = memo(function ChatInterface({
         setIsTruncating(false)
         if (!sessionId) {
             adoptedSessionIdRef.current = null
+            setGeneList(null)
             // New chat - show welcome message and create session
             setMessages([
                 {
@@ -2333,6 +2550,7 @@ export const ChatInterface = memo(function ChatInterface({
                 adoptedSessionIdRef.current = null
                 return
             }
+            setGeneList(null)
             setMessages([])
             setIsHistoryLoading(true)
             // Load session history (guests have no persistent history)
@@ -2853,17 +3071,19 @@ export const ChatInterface = memo(function ChatInterface({
         })
     }, [messages, onContextUpdate])
 
-    const sendMessageText = useCallback(async (messageText: string) => {
+    const sendMessageText = useCallback(async (messageText: string, extra?: Pick<ChatRequest, "repeat">) => {
         if (!messageText || isLoading) {
             return
         }
 
         lastUserQueryRef.current = messageText
+        lastUserExtraRef.current = extra  // so Retry sends a repeat again with its genes and steps
 
         const userMessage: ChatMessage = {
             role: "user",
             content: messageText,
             timestamp: new Date(),
+            attachedGeneList: geneList ? `${geneList.name} (${geneList.genes.length} genes)` : undefined,
         }
 
         setMessages((prev) => [...prev, userMessage])
@@ -2883,6 +3103,8 @@ export const ChatInterface = memo(function ChatInterface({
                 {
                     message: messageText,
                     session_id: sessionId || undefined,
+                    gene_list: geneList ? { name: geneList.name, genes: geneList.genes } : undefined,
+                    ...extra,
                 },
                 (status) => {
                     setStreamStatus(status)
@@ -2973,6 +3195,12 @@ export const ChatInterface = memo(function ChatInterface({
                 confidence: response.confidence,
                 visualizations: (response.visualizations || []) as unknown as AnyVisualization[],
                 executionTrace: response.execution_trace?.length ? response.execution_trace : undefined,
+                numberCheck: response.number_check || undefined,
+                toolCalls: response.tool_calls?.length ? response.tool_calls : undefined,
+                investigation: response.investigation || undefined,
+                investigationOffer: response.investigation_offer || undefined,
+                literatureCheck: response.literature_check || undefined,
+                literatureOffer: response.literature_offer || undefined,
             }
 
             setMessages((prev) => {
@@ -3032,7 +3260,7 @@ export const ChatInterface = memo(function ChatInterface({
             setIsLoading(false)
             setStreamStatus(null)
         }
-    }, [isLoading, sessionId, scrollToBottom, onSessionChange])
+    }, [isLoading, sessionId, scrollToBottom, onSessionChange, geneList])
 
     const handleSend = useCallback(async (textOverride?: string | any) => {
         // Workaround for browser automation: check DOM value if React state is empty
@@ -3239,6 +3467,8 @@ export const ChatInterface = memo(function ChatInterface({
                 onRequestResubmitEdit={handleRequestResubmitEdit}
                 isEditingBusy={isLoading || isTruncating}
                 onSend={handleSend}
+                onRetry={() => void sendMessageText(lastUserQueryRef.current, lastUserExtraRef.current)}
+                onRepeat={handleRepeat}
                 lastUserQuery={lastUserQueryRef.current}
                 streamStatus={streamStatus}
                 searchTerm={searchTerm}
@@ -3270,10 +3500,96 @@ export const ChatInterface = memo(function ChatInterface({
 
             {/* Input */}
             <div className="border-t border-border p-3 md:p-6">
+                {geneList && (
+                    <div className="max-w-4xl mx-auto mb-2 flex flex-wrap items-center gap-2 text-xs">
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-teal-300 dark:border-teal-700 bg-teal-50 dark:bg-teal-950/30 px-3 py-1 text-teal-800 dark:text-teal-200">
+                            <FileText className="w-3.5 h-3.5" />
+                            <button type="button" onClick={() => setGeneListDialogOpen(true)} className="font-medium hover:underline" title="Show what the check found">
+                                {geneList.name}
+                            </button>
+                            <span>· {geneList.genes.length} {geneList.genes.length === 1 ? "gene" : "genes"}</span>
+                            <button type="button" onClick={() => setGeneList(null)} className="ml-0.5 rounded-full hover:bg-teal-100 dark:hover:bg-teal-900/40" title="Remove the list" aria-label="Remove the gene list">
+                                <X className="w-3.5 h-3.5" />
+                            </button>
+                        </span>
+                        <span className="text-muted-foreground">Questions about &quot;my list&quot; use these genes.</span>
+                        {geneList.genes.length >= 5 && (
+                            <button
+                                type="button"
+                                onClick={() => void sendMessageText("Which treatments does my list predict response to?")}
+                                disabled={isLoading}
+                                className="inline-flex items-center gap-1 rounded-full border border-border px-2.5 py-1 text-foreground hover:bg-muted disabled:opacity-50"
+                                title="Test the list against treatment response in every ClinicalOmicsDB trial study"
+                            >
+                                <Pill className="w-3.5 h-3.5" />
+                                Match to treatments
+                            </button>
+                        )}
+                    </div>
+                )}
                 <div className="max-w-4xl mx-auto flex gap-2 relative">
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        onClick={() => setGeneListDialogOpen(true)}
+                        disabled={isLoading || isTruncating}
+                        title="Attach a gene list"
+                        aria-label="Attach a gene list"
+                    >
+                        <Paperclip className="w-4 h-4" />
+                    </Button>
+                    <GeneListDialog
+                        open={geneListDialogOpen}
+                        onOpenChange={setGeneListDialogOpen}
+                        attached={geneList}
+                        onAttach={setGeneList}
+                    />
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        onClick={() => setGeneReportDialogOpen(true)}
+                        disabled={isLoading || isTruncating}
+                        title="Gene report"
+                        aria-label="Gene report"
+                    >
+                        <FileBarChart className="w-4 h-4" />
+                    </Button>
+                    <GeneReportDialog
+                        open={geneReportDialogOpen}
+                        onOpenChange={setGeneReportDialogOpen}
+                        onRun={(gene) => void sendMessageText(`Report on ${gene}`)}
+                    />
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        onClick={() => setInvestigateDialogOpen(true)}
+                        disabled={isLoading || isTruncating}
+                        title="Investigate"
+                        aria-label="Investigate"
+                    >
+                        <Microscope className="w-4 h-4" />
+                    </Button>
+                    <InvestigateDialog
+                        open={investigateDialogOpen}
+                        onOpenChange={setInvestigateDialogOpen}
+                        onRun={(request) => void sendMessageText(request)}
+                    />
+                    <RepeatDialog
+                        calls={repeatCalls}
+                        attachedList={geneList}
+                        onOpenChange={(open) => { if (!open) setRepeatCalls(null) }}
+                        onRun={(genes, description) => {
+                            if (repeatCalls) void sendMessageText(`${REPEAT_PREFIX}${description}`, { repeat: { tool_calls: repeatCalls, genes } })
+                        }}
+                    />
                     <Input
                         ref={chatInputRef}
-                        placeholder="Ask about genes, expression, survival, drug targets, trials, pathways, networks, or literature..."
+                        placeholder={geneList
+                            ? "Ask about your list, e.g. which genes in my list are linked to survival?"
+                            : "Ask about genes, expression, survival, drug targets, trials, pathways, networks, or literature..."}
                         value={input}
                         onChange={(e) => { setInput(e.target.value); inputRef.current = e.target.value }}
                         onKeyPress={(e) => e.key === "Enter" && handleSend()}

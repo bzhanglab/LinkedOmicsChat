@@ -29,6 +29,10 @@ except ImportError:
 # The slowest normal call, a 50-gene batch, takes about 40 s; a call past this limit fails
 # instead of waiting on a stuck outside service (some requests allow up to 5,000 s).
 TOOL_CALL_TIMEOUT_SECONDS = 180
+# The TCGA service fails (HTTP 500, closed connections) with more than a couple of calls at once, so
+# every caller of the aggregator (the chat agent, direct runs, the MCP service) shares this limit
+TCGA_TOOLS = ("linkedomics::analyze_tcga_survival_associations", "linkedomics::analyze_tcga_cis_associations")
+TCGA_CONCURRENCY = 2
 
 
 def _is_array(schema: Dict[str, Any]) -> bool:
@@ -57,6 +61,7 @@ class MCPAggregator:
         self.servers: Dict[str, Any] = {}  # Dict[str, dict with server params]
         self.tools: Dict[str, Dict[str, Any]] = {}  # Dict[str, tool metadata]
         self._initialized = False
+        self._tcga_slots = asyncio.Semaphore(TCGA_CONCURRENCY)
         
     async def initialize(self):
         """Initialize MCP connections"""
@@ -184,7 +189,14 @@ class MCPAggregator:
             logger.error(f"Failed to discover tools from MCP server {name}: {e}")
             raise
     
-    async def call_tool(
+    async def call_tool(self, tool_id: str, arguments: Dict[str, Any]) -> Any:
+        """Call a tool, waiting for a TCGA slot first if it is a TCGA tool (see _call_tool_now)."""
+        if tool_id in TCGA_TOOLS:
+            async with self._tcga_slots:
+                return await self._call_tool_now(tool_id, arguments)
+        return await self._call_tool_now(tool_id, arguments)
+
+    async def _call_tool_now(
         self,
         tool_id: str,
         arguments: Dict[str, Any]

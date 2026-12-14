@@ -1,6 +1,6 @@
 # MCP tool servers
 
-These are the three FastMCP servers behind LinkedOmicsChat's 26 tools. The backend never keeps them running:
+These are the three FastMCP servers behind LinkedOmicsChat's 27 tools. The backend never keeps them running:
 `services/mcp_aggregator.py` starts the relevant server as a stdio subprocess for each tool call and lets it
 exit afterwards. Changes to a server file therefore take effect on the next call, without restarting the
 backend; in Docker, `backend/` is bind-mounted, so the same is true there. The cost is about 0.6–0.8 s of
@@ -54,6 +54,11 @@ means, and how to read the result. Then:
 4. In `frontend/components/ToolExplorer.tsx`, add an example input to `TOOL_EXAMPLE_ARGS` (used by the Tools
    view and by `admin/check_tools.py`) and a plain name and one-line summary to `TOOL_DISPLAY` (without one, the
    Tools view shows the function name). Add a data-source entry in `frontend/lib/toolCategories.ts`.
+5. Add a sentence for it to `SENTENCES` in `frontend/lib/methodsExport.ts`, naming the resource it cites; without
+   one, the methods text export describes it only as "also used".
+6. If it analyzes one gene, it can be repeated for other genes: add it to `_GENE_ARG` in
+   `services/repeat_workflow.py` (and its batch tool to `_BATCH_OF`), give it a column name in `_LABELS` and a
+   cell summary in `_HEADLINES`, and add it to `GENE_ARG` (or `BATCH_TOOLS`) in `frontend/lib/repeat.ts`.
 
 Each server also runs on its own (`venv/bin/python mcp_servers/literature_server.py`), but it then just waits
 for an MCP client on stdin. In practice it is easier to try a tool through the app's Tools view or

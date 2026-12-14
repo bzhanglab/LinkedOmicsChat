@@ -28,8 +28,41 @@ const REFERENCES = [
     { resource: "MyGene.info (gene ID conversion)", pmid: "27154141", citation: "Xin J, Mark A, Afrasiabi C, et al. High-performance web services for querying gene and variant annotation. Genome Biol. 2016;17:91." },
 ]
 
-// Example questions are from the golden test set (backend/examples/langgraph_golden_queries.json).
+// Example questions are from the golden test set (backend/examples/langgraph_golden_queries.json),
+// except the gene report, investigation, literature check, gene list, and treatment response matching examples.
 const ANALYSES = [
+    {
+        name: "Gene report",
+        desc: "Seven analyses of one gene at once: tumor vs. normal and survival in CPTAC, survival across TCGA cohorts, the drug-target profile, treatment response in trials, FunMap neighbors, and recent PubMed articles, with a written overview. Ask for one or use the report button next to the chat box.",
+        example: "Report on ERBB2",
+    },
+    {
+        name: "Investigation mode",
+        desc: "A decision question about one gene in one cancer (is it a drug target, is it a prognostic marker), answered with a fixed set of analyses and a report that rates each line of evidence by written rules, lists the gaps, and gives a verdict. Click the Investigate button next to the chat box or ask for one.",
+        example: "Investigate CDK4 as a drug target in breast cancer",
+    },
+    {
+        name: "Literature check",
+        desc: "Published findings about one gene in one cancer, read from about 20 PubMed abstracts and set beside CPTAC and TCGA: each finding with its paper, a verbatim quote, the data results, and a verdict (supported, opposite, mixed, not seen in these data, or can't test).",
+        example: "Check the literature on SPP1 in lung adenocarcinoma",
+    },
+    {
+        name: "Your own gene list",
+        desc: "Attach a list with the paperclip next to the chat box, as a text, CSV, or TSV file or pasted genes. Ensembl and UniProt IDs and old gene names are converted to current symbols. Questions about \"my list\" then run enrichment on the whole list, up to 2,000 genes, and per-gene analyses on its first 50.",
+        // No example link: a question about "my list" needs a list attached first
+        example: "",
+    },
+    {
+        name: "Treatment response matching",
+        desc: "Your own gene list or signature, tested against treatment response in all 67 trial-linked studies in ClinicalOmicsDB. In each study, the genes as a group rank toward responders or non-responders; the answer sums up how consistently they do so for checkpoint inhibitors, chemotherapy, and other targeted therapy, with a plot and a table of every study. Attach a list and click \"Match to treatments\", or type 5 or more genes.",
+        example: "Does this signature predict response to immunotherapy: CXCL9, CXCL10, IDO1, GZMB, CD8A, STAT1, LAG3, PDCD1LG2?",
+    },
+    {
+        name: "Repeat for other genes",
+        desc: "Run an answer's analyses of a single gene again for up to 10 other genes, without the language model: hold the pointer over the answer and click \"Repeat for other genes\". The result is one table with a row per gene, followed by the plots.",
+        // No example link: a repeat starts from an earlier answer
+        example: "",
+    },
     {
         name: "Survival",
         desc: "CPTAC survival by RNA or protein in 10 cohorts, and TCGA survival by RNA, methylation, RPPA, copy number, or miRNA in 35 cohorts. TCGA also supports pan-cancer comparisons and genome-wide scans within a cohort. TCGA results include Kaplan-Meier plots with at-risk tables; in pan-cancer comparisons, for up to five cohorts with p < 0.05.",
@@ -52,7 +85,7 @@ const ANALYSES = [
     },
     {
         name: "Treatment response",
-        desc: "Genes and gene sets associated with response or resistance in ClinicalOmicsDB studies, study lookup by drug or cancer type, and cross-study meta-analysis.",
+        desc: "Genes and gene sets associated with response or resistance in ClinicalOmicsDB studies, study lookup by drug or cancer type, cross-study meta-analysis, and matching your own gene list to treatment response.",
         example: "Which genes best predict paclitaxel response in breast cancer?",
     },
     {
@@ -153,8 +186,10 @@ export function AboutContent() {
                             comes back as the plots and tables those analyses produce, with a short written summary.
                         </p>
                         <p className="text-base text-muted-foreground leading-relaxed">
-                            It covers 35 TCGA cohorts and 10 CPTAC cohorts through 26 analysis tools. It is free and needs
+                            It covers 35 TCGA cohorts and 10 CPTAC cohorts through 27 analysis tools. It is free and needs
                             no account; signing in adds saved history, sharing, HTML export, and higher hourly limits.
+                            Other AI assistants, such as Claude and ChatGPT, can use the same analyses through MCP; see{" "}
+                            <Link href="/docs#mcp" className="text-primary hover:underline">Use from your AI assistant</Link>.
                         </p>
                         <div>
                             <h2 className="text-lg font-semibold mb-3">Try an example</h2>
@@ -193,8 +228,9 @@ export function AboutContent() {
                                 The other resources (ClinicalOmicsDB, LinkedOmics Targets, FunMap, WebGestalt, PubMed, and
                                 MyGene.info) are described under{" "}
                                 <Link href="/docs#data-sources" className="text-primary hover:underline">Data sources</Link>{" "}
-                                in the documentation. LinkedOmicsChat keeps no copy of any of these datasets; each analysis
-                                queries the service when you ask.
+                                in the documentation. Each analysis queries the service when you ask; LinkedOmicsChat keeps
+                                copies only of the drug-target index (for a day) and of ClinicalOmicsDB&rsquo;s per-study gene
+                                rankings for treatment response matching (refreshed weekly).
                             </p>
                         </div>
 
@@ -210,7 +246,7 @@ export function AboutContent() {
                         <div>
                             <h2 className="text-xl font-semibold mb-2">Analyses</h2>
                             <p className="text-base text-muted-foreground mb-4">
-                                One example question per analysis; clicking one opens a new chat with the question filled in, ready to send.
+                                Each analysis with an example question; clicking one opens a new chat with the question filled in, ready to send.
                             </p>
                             <dl className="divide-y divide-border rounded-lg border border-border bg-white/70 dark:bg-transparent">
                                 {ANALYSES.map((a) => (
@@ -218,7 +254,7 @@ export function AboutContent() {
                                         <dt className="font-semibold text-base">{a.name}</dt>
                                         <dd className="mt-1 sm:mt-0 text-sm text-muted-foreground leading-relaxed">
                                             {a.desc}
-                                            <span className="block mt-1.5"><QuestionLink q={a.example} /></span>
+                                            {a.example && <span className="block mt-1.5"><QuestionLink q={a.example} /></span>}
                                         </dd>
                                     </div>
                                 ))}

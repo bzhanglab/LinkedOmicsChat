@@ -22,6 +22,7 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
     "meta_analyze_response_gene_sets":   "Running pathway meta-analysis...",
     "rank_study_response_genes":           "Fetching study gene rankings...",
     "rank_study_response_gene_sets":       "Fetching study pathway rankings...",
+    "match_signature_to_treatment_response": "Matching your genes to treatment response...",
     // FunMap / network
     "get_funmap_functional_neighborhood":            "Exploring functional network...",
     "get_drug_target_profile":                     "Checking drug targets...",
@@ -332,6 +333,13 @@ export interface ExecutionTraceStep {
     output_tokens?: number
 }
 
+/** One tool call behind an answer, with the inputs it ran with (sent with chat history). */
+export interface ToolCallRecord {
+    tool_id: string
+    arguments: Record<string, unknown>
+    status: "ok" | "error" | "missing" | "empty"
+}
+
 export interface ChatMessage {
     role: "user" | "assistant" | "system"
     content: string
@@ -355,6 +363,29 @@ export interface ChatMessage {
     toolsUsed?: string[]
     visualizations?: AnyVisualization[]
     executionTrace?: ExecutionTraceStep[]
+    toolCalls?: ToolCallRecord[]  // used by the exports and by "Repeat for other genes"
+    attachedGeneList?: string  // user messages sent with a gene list, e.g. "genes.csv (74 genes)"; not saved
+    numberCheck?: NumberCheck
+    investigation?: InvestigationInfo  // set on investigation answers
+    investigationOffer?: string  // the investigation offered under an ordinary answer, as request text
+    literatureCheck?: LiteratureCheckInfo  // set on literature check answers
+    literatureOffer?: string  // the literature check offered under an answer, as request text
+}
+
+/** What a literature check answer covered (backend services/literature_check.py). */
+export interface LiteratureCheckInfo {
+    gene: string
+    cancer: string  // CPTAC cohort code, e.g. "LUAD"
+    papers: number
+    counts: Record<string, number>  // findings per verdict: supported, opposite, mixed, not_seen, cant_test
+}
+
+/** What an investigation answer covered (backend services/investigation.py). */
+export interface InvestigationInfo {
+    gene: string
+    cancer: string  // CPTAC cohort code, e.g. "BRCA"
+    question: "target" | "prognostic"
+    verdict: string  // strong, moderate, limited, mixed, against, none, or insufficient_data
 }
 
 /** Map a tool name to its human-readable data source with a URL. */
@@ -423,6 +454,23 @@ export interface ChatRequest {
     message: string
     session_id?: string
     context?: Record<string, unknown>
+    gene_list?: { name: string; genes: string[] }
+    // Repeat an earlier answer's tool calls for these genes, without the model
+    repeat?: { tool_calls: ToolCallRecord[]; genes: string[] }
+}
+
+/** The result of checking an uploaded or pasted gene list (POST /api/v1/chat/gene-list). */
+export interface GeneListCheck {
+    name: string
+    column: string | null
+    genes: string[]
+    entries: number
+    converted: { from: string; to: string }[]
+    renamed: { from: string; to: string }[]
+    ambiguous: { name: string; matches: string[] }[]
+    unrecognized: string[]
+    truncated: number
+    lookup_failed: boolean
 }
 
 export interface GoldenQueryCase {
@@ -457,7 +505,30 @@ export interface ChatResponse {
     is_general_knowledge?: boolean
     confidence?: "high" | "partial" | "low" | "general_knowledge" | "clarification"
     execution_trace?: ExecutionTraceStep[]
+    number_check?: NumberCheck | null
+    tool_calls?: ToolCallRecord[]
+    investigation?: InvestigationInfo
+    investigation_offer?: string
+    literature_check?: LiteratureCheckInfo
+    literature_offer?: string
     metadata?: Record<string, unknown>
+}
+
+/** One number in an answer's written summary, checked against the tool results (backend services/number_check.py). */
+export interface CheckedNumber {
+    text: string
+    status: "found" | "not_found" | "not_checked"
+    kind?: "count" | "threshold"
+    source?: { tool: string; path: string; value: string }
+}
+
+export interface NumberCheck {
+    marked: string  // the checked text with each number written as [text](#num:index)
+    numbers: CheckedNumber[]
+    counts: { found: number; not_found: number; not_checked: number }
+    // "message" when the checked text is the message itself (answers with literature have no
+    // separate summary); otherwise it is the summary
+    target?: "message"
 }
 
 export interface AdminOverview {
@@ -586,6 +657,11 @@ export const chatAPI = {
         return response.data
     },
 
+    async checkGeneList(text: string, name?: string): Promise<GeneListCheck> {
+        const response = await api.post<GeneListCheck>("/api/v1/chat/gene-list", { text, name })
+        return response.data
+    },
+
     async streamMessage(
         request: ChatRequest,
         onStatus: (status: string) => void,
@@ -608,7 +684,10 @@ export const chatAPI = {
             let detail = response.statusText
             try {
                 const errBody = await response.json()
-                if (errBody?.detail) detail = errBody.detail
+                // A rejected request (422) lists its problems; show their text, not "[object Object]"
+                const d = errBody?.detail
+                if (typeof d === "string") detail = d
+                else if (Array.isArray(d)) detail = d.map((item: { msg?: string }) => item?.msg).filter(Boolean).join("; ") || detail
             } catch {}
             throw new Error(detail)
         }

@@ -22,6 +22,7 @@ from core.config import settings
 from core.llm_factory import LLMFactory
 from core.database import SessionLocal
 from models.database import ChatSession, ChatMessage as DBChatMessage, TokenUsage, GuestTokenUsage
+from mcp_servers.signature_matching import compact_for_model as signature_compact_for_model
 from services.mcp_aggregator import MCPAggregator
 
 logger = logging.getLogger(__name__)
@@ -695,6 +696,211 @@ def _generate_enrichment_static(rows: list, title: str) -> Optional[dict]:
         return None
 
 
+def _parse_tile_entry(msg: str, is_survival: bool) -> tuple[int, Optional[float], bool]:
+    """Read one cohort's CPTAC message as (direction, p-value, significant)."""
+    import re
+    if not msg or msg in ("Data unavailable", "-", ""):
+        return 0, None, False
+    m = re.search(r'p=([\d.e+\-]+)', msg, re.IGNORECASE)
+    pval = abs(float(m.group(1))) if m else None
+    msg_l = msg.lower()
+    if is_survival:
+        if "higher expression associated with poor" in msg_l:
+            return 1, pval, True
+        if "lower expression associated with poor" in msg_l:
+            return -1, pval, True
+    else:
+        if "significantly higher" in msg_l:
+            return 1, pval, True
+        if "significantly lower" in msg_l:
+            return -1, pval, True
+    return 0, pval, False
+
+
+# Batches with more genes than this (typically an uploaded list) get one combined heatmap
+# instead of one tile plot per gene.
+_COMBINED_TILE_MIN_GENES = 11
+
+# Other per-gene plots for long batches stop after this many genes; the written answer still
+# covers every gene.
+_BATCH_PLOT_GENE_LIMIT = 10
+
+
+def _batch_plot_note(total: int) -> str:
+    return (
+        f"_Plots are shown for the first {_BATCH_PLOT_GENE_LIMIT} of {total} genes; the written answer "
+        "covers all of them. Ask about a single gene to see its plot._\n"
+    )
+
+
+def _generate_gene_list_tile_static(batch_data: dict, is_survival: bool = False) -> Optional[dict]:
+    """Generate one gene × cohort heatmap (RNA and protein panels) for a multi-gene CPTAC batch.
+
+    Uses the same colors as the single-gene tile: red for higher in tumor (or higher expression
+    with poor survival), blue for the opposite, grey for not significant or no data.
+    """
+    try:
+        import io, base64, csv as _csv, math
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Patch
+
+        genes = [g for g, v in batch_data.items() if isinstance(v, dict) and ("protein_level" in v or "RNA_level" in v)]
+        if not genes:
+            return None
+        layer_keys = [("RNA", "RNA_level"), ("Protein", "protein_level")]
+        cancers = sorted({c for g in genes for _, key in layer_keys for c in ((batch_data[g].get(key) or {}).get("data") or {})})
+        if not cancers:
+            return None
+
+        cells, csv_rows, sig_scores = {}, [], []
+        for g in genes:
+            for layer, key in layer_keys:
+                layer_data = (batch_data[g].get(key) or {}).get("data") or {}
+                for cancer in cancers:
+                    msg = layer_data.get(cancer, "Data unavailable")
+                    direction, pval, sig = _parse_tile_entry(msg, is_survival)
+                    cells[(g, layer, cancer)] = (direction, pval, sig)
+                    if sig and pval and pval > 0:
+                        sig_scores.append(-math.log10(pval))
+                    csv_rows.append([g, layer, cancer, msg, {1: "up", -1: "down", 0: "NS"}[direction],
+                                     f"{pval:.4e}" if pval is not None else "", "yes" if sig else "no"])
+        max_neglog_p = max(max(sig_scores) if sig_scores else 6.0, 1.5)
+
+        # About 2 in for the title, cohort labels and legend, plus the rows, so rows keep their
+        # size from 2 genes to 50
+        height = 2.0 + 0.22 * len(genes)
+        fig, axes = plt.subplots(1, 2, figsize=(max(9, len(cancers) * 1.3 + 2), height), sharey=True)
+        fig.patch.set_facecolor("white")
+        for ax, (layer, _) in zip(axes, layer_keys):
+            for ri, g in enumerate(genes):
+                for ci, cancer in enumerate(cancers):
+                    direction, pval, sig = cells[(g, layer, cancer)]
+                    if sig and pval and pval > 0:
+                        intensity = min(1.0, -math.log10(pval) / max_neglog_p)
+                        fade = 1.0 - intensity * 0.75
+                        color = (1.0, fade, fade) if direction > 0 else (fade, fade, 1.0)
+                    else:
+                        color = (0.88, 0.88, 0.88)
+                    ax.add_patch(plt.Rectangle([ci - 0.46, ri - 0.46], 0.92, 0.92, facecolor=color, edgecolor="#cccccc", linewidth=0.5))
+            ax.set_xlim(-0.55, len(cancers) - 0.45)
+            ax.set_ylim(len(genes) - 0.45, -0.55)
+            ax.set_xticks(range(len(cancers)))
+            ax.set_xticklabels(cancers, fontsize=8, rotation=45, ha="left")
+            ax.xaxis.tick_top()
+            ax.set_yticks(range(len(genes)))
+            ax.set_yticklabels(genes, fontsize=7.5)
+            ax.tick_params(length=0)
+            ax.set_title(layer, fontsize=10, pad=28)
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+
+        labels = (["Higher expr → poor survival", "Lower expr → poor survival"] if is_survival
+                  else ["Higher in tumor", "Lower in tumor"])
+        fig.legend(handles=[Patch(facecolor="#c0392b", label=labels[0]), Patch(facecolor="#2980b9", label=labels[1]),
+                            Patch(facecolor="#dddddd", label="Not significant or no data")],
+                   loc="lower center", fontsize=8, ncol=3, frameon=False)
+        title = f"{len(genes)} genes: {'Survival Association' if is_survival else 'Tumor vs. Normal'} — CPTAC"
+        fig.suptitle(title, fontsize=11)
+        # tight_layout makes room for the suptitle itself; the top margin only keeps a small gap under it
+        fig.tight_layout(rect=[0, 0.4 / height + 0.02, 1, 1 - 0.12 / height])
+
+        png_buf = io.BytesIO()
+        fig.savefig(png_buf, format="png", dpi=150, bbox_inches="tight")
+        svg_buf = io.BytesIO()
+        fig.savefig(svg_buf, format="svg", bbox_inches="tight")
+        plt.close(fig)
+
+        csv_buf = io.StringIO()
+        writer = _csv.writer(csv_buf)
+        writer.writerow(["gene", "layer", "cancer", "full_message", "direction", "pvalue", "significant"])
+        writer.writerows(csv_rows)
+        return {
+            "png_b64": base64.b64encode(png_buf.getvalue()).decode(),
+            "svg": svg_buf.getvalue().decode(),
+            "csv": csv_buf.getvalue(),
+            "title": title,
+        }
+    except Exception as e:
+        logger.warning(f"[Gene list tile] Failed to generate: {e}")
+        return None
+
+
+_SIGNATURE_PLOT_STUDIES = 20
+
+
+def _generate_signature_dot_plot(results: list, n_genes: int) -> Optional[dict]:
+    """One dot per study for the top studies of a signature match: the score on the x-axis,
+    dark dots for FDR < 0.05, and dot size by number of patients. The CSV has every study."""
+    try:
+        import io, base64, csv as _csv, math
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.lines import Line2D
+
+        rows = [r for r in results if isinstance(r, dict)][:_SIGNATURE_PLOT_STUDIES]
+        if not rows:
+            return None
+
+        def label(r: dict) -> str:
+            # The study ID tells trial arms apart (GSE194040_Paclitaxel_AMG386); the shared start of
+            # their treatment lists does not. The table has the full treatment.
+            study = str(r.get("study_id", ""))
+            study = study if len(study) <= 40 else study[:39] + "…"
+            return f"{study} · {r.get('cancer', '')}" + (" †" if r.get("small_study") else "")
+
+        fig, ax = plt.subplots(figsize=(8, 1.2 + 0.32 * len(rows)))
+        fig.patch.set_facecolor("white")
+        for i, r in enumerate(rows):
+            patients = (r.get("responders") or 0) + (r.get("non_responders") or 0)
+            significant = (r.get("fdr") if r.get("fdr") is not None else 1.0) < 0.05
+            ax.scatter(r.get("score", 0), i, s=20 + 6 * math.sqrt(max(patients, 0)),
+                       color="#0f766e" if significant else "#c9ced6", edgecolor="#334155", linewidth=0.5, zorder=3)
+        ax.axvline(0, color="#94a3b8", linewidth=0.8, zorder=1)
+        ax.set_xlim(-1.05, 1.05)
+        ax.set_ylim(len(rows) - 0.5, -0.5)
+        ax.set_yticks(range(len(rows)))
+        ax.set_yticklabels([label(r) for r in rows], fontsize=8)
+        ax.set_xlabel("← higher in non-responders      Score      higher in responders →", fontsize=9)
+        ax.grid(axis="x", color="#e2e8f0", linewidth=0.6, zorder=0)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.legend(handles=[
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#0f766e", markeredgecolor="#334155", markersize=7, label="FDR < 0.05"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#c9ced6", markeredgecolor="#334155", markersize=7, label="FDR ≥ 0.05"),
+        ], loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8, frameon=False)
+        title = f"{n_genes}-gene signature vs. treatment response — ClinicalOmicsDB"
+        ax.set_title(title + (f" (top {len(rows)} of {len(results)} studies)" if len(results) > len(rows) else ""), fontsize=10)
+        fig.tight_layout()
+
+        png_buf = io.BytesIO()
+        fig.savefig(png_buf, format="png", dpi=150, bbox_inches="tight")
+        svg_buf = io.BytesIO()
+        fig.savefig(svg_buf, format="svg", bbox_inches="tight")
+        plt.close(fig)
+
+        csv_buf = io.StringIO()
+        writer = _csv.writer(csv_buf)
+        writer.writerow(["study_id", "cancer", "treatment", "responders", "non_responders", "small_study",
+                         "genes_measured", "higher_in", "score", "p_value", "fdr", "driving_genes"])
+        for r in results:
+            writer.writerow([r.get("study_id"), r.get("cancer"), r.get("treatment"), r.get("responders"),
+                             r.get("non_responders"), r.get("small_study"), r.get("genes_measured"), r.get("higher_in"),
+                             r.get("score"), r.get("p_value"), r.get("fdr"),
+                             ";".join(g.get("gene", "") for g in r.get("driving_genes") or [])])
+        return {
+            "png_b64": base64.b64encode(png_buf.getvalue()).decode(),
+            "svg": svg_buf.getvalue().decode(),
+            "csv": csv_buf.getvalue(),
+            "title": title,
+        }
+    except Exception as e:
+        logger.warning(f"[Signature plot] Failed to generate: {e}")
+        return None
+
+
 def _generate_expression_tile_static(data: dict, gene: str, is_survival: bool = False) -> Optional[dict]:
     """Generate a 2-row × N-col color tile matrix for expression or survival data.
 
@@ -719,22 +925,7 @@ def _generate_expression_tile_static(data: dict, gene: str, is_survival: bool = 
             return None
 
         def _parse_entry(msg: str):
-            if not msg or msg in ("Data unavailable", "-", ""):
-                return 0, None, False
-            m = re.search(r'p=([\d.e+\-]+)', msg, re.IGNORECASE)
-            pval = abs(float(m.group(1))) if m else None
-            msg_l = msg.lower()
-            if is_survival:
-                if "higher expression associated with poor" in msg_l:
-                    return 1, pval, True
-                if "lower expression associated with poor" in msg_l:
-                    return -1, pval, True
-            else:
-                if "significantly higher" in msg_l:
-                    return 1, pval, True
-                if "significantly lower" in msg_l:
-                    return -1, pval, True
-            return 0, pval, False
+            return _parse_tile_entry(msg, is_survival)
 
         layers = [("Protein", p_data), ("RNA", r_data)]
         n_cols = len(cancers)
@@ -2353,6 +2544,8 @@ class MCPOrchestrator:
         user_id: str,
         session_id: Optional[str] = None,
         client_ip: Optional[str] = None,
+        gene_list: Optional[Dict[str, Any]] = None,
+        repeat: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Stream the execution progress using Server-Sent Events (SSE).
@@ -2360,7 +2553,9 @@ class MCPOrchestrator:
         """
         if self._langgraph_orch:
             # We must use 'async for' to yield chunks from the delegated generator
-            async for chunk in self._langgraph_orch.process_query_stream(query, user_id, session_id, client_ip=client_ip):
+            async for chunk in self._langgraph_orch.process_query_stream(
+                query, user_id, session_id, client_ip=client_ip, gene_list=gene_list, repeat=repeat
+            ):
                 yield chunk
         else:
             import json
@@ -2374,6 +2569,8 @@ class MCPOrchestrator:
         user_id: str,
         session_id: Optional[str] = None,
         client_ip: Optional[str] = None,
+        gene_list: Optional[Dict[str, Any]] = None,
+        repeat: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Process a user query using MCP tools
@@ -2383,13 +2580,17 @@ class MCPOrchestrator:
             user_id: User identifier
             session_id: Optional session ID for context
             client_ip: Client IP for guest token tracking
+            gene_list: Attached gene list (LangGraph only)
+            repeat: Earlier tool calls to repeat for other genes (LangGraph only)
 
         Returns:
             Response with data from MCP tools
         """
         # Delegate to LangGraph when available
         if self._langgraph_orch:
-            return await self._langgraph_orch.process_query(query, user_id, session_id, client_ip=client_ip)
+            return await self._langgraph_orch.process_query(
+                query, user_id, session_id, client_ip=client_ip, gene_list=gene_list, repeat=repeat
+            )
 
         # ── Legacy single-shot planner (fallback) ───────────────────────────
         try:
@@ -3019,6 +3220,34 @@ Classify this query. Return JSON only."""
             }
             return _rewrap_payload(v, compact_payload)
 
+        _TARGET_SUMMARY_FIELDS = (
+            "tier", "Family", "antigen", "cell_line_dependency", "tumor_increase_summary", "tumor_overexpression",
+            "cnv_driver", "mutation_cis_effect", "methylation_driver", "tsg_dependency", "tumor_associated_antigen",
+        )
+
+        def _compact_large_target_batch_payload(v: Any) -> Any:
+            # A full profile is ~30 KB, mostly display tables, so 50 of them would be cut off
+            # after a few genes; long batches keep only the fields an answer needs.
+            _, payload = _parsed_payload(v)
+            profiles = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(profiles, dict) or len(profiles) < _COMBINED_TILE_MIN_GENES:
+                return v
+            compact_data: Dict[str, Any] = {}
+            for gene, entry in profiles.items():
+                profile = entry.get("result") if isinstance(entry, dict) else None
+                if not isinstance(profile, dict):
+                    compact_data[gene] = entry
+                    continue
+                compact = {k: profile[k] for k in _TARGET_SUMMARY_FIELDS if k in profile}
+                # Targets writes "NA" for a gene without drugs
+                drugs = [d.strip() for d in str(profile.get("drugs") or "").split(";") if d.strip() not in ("", "NA")]
+                tiers = [t.strip() for t in str(profile.get("drug_tiers") or "").split(";")]
+                if drugs:
+                    compact["drug_count"] = len(drugs)
+                    compact["drugs_with_tiers"] = [f"{d} ({t})" if t else d for d, t in zip(drugs, tiers + [""] * len(drugs))][:12]
+                compact_data[gene] = {"result": compact}
+            return _rewrap_payload(v, {**payload, "data": compact_data})
+
         def _compact_target_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
             # The display fields (_table_map, _plot_map, _drug_details: tables, plot data, database
             # links) and the full neoepitope list can be tens of KB (KRAS: ~60 KB), which would push
@@ -3060,7 +3289,8 @@ Classify this query. Return JSON only."""
             if bare_tool_id.endswith("analyze_tcga_cis_associations"):
                 return _compact_tcga_cis_mode4_payload(value)
             if bare_tool_id.endswith("get_drug_target_profile") or bare_tool_id.endswith("batch_get_drug_target_profiles"):
-                return _compact_target_payload(value)
+                # Long batches keep only their summary fields; shorter ones and single genes drop display fields
+                return _compact_target_payload(_compact_large_target_batch_payload(value))
             if bare_tool_id.endswith("search_gene_response_trials") or bare_tool_id.endswith("search_gene_set_response_trials"):
                 return _compact_trial_tool_payload(value)
             if bare_tool_id.endswith("meta_analyze_response_genes"):
@@ -3069,6 +3299,9 @@ Classify this query. Return JSON only."""
                 return _compact_meta_analysis_tool_payload(value, item_key="top_gene_sets", label_key="gene_set")
             if bare_tool_id.endswith("get_funmap_functional_neighborhood"):
                 return _compact_funmap_payload(value)
+            if bare_tool_id.endswith("match_signature_to_treatment_response"):
+                _, payload = _parsed_payload(value)
+                return _rewrap_payload(value, signature_compact_for_model(payload)) if isinstance(payload, dict) else value
             return value
 
         compact: Dict[str, Any] = {}
@@ -3675,8 +3908,14 @@ Do NOT suggest questions about: protein structure, sequence alignment, GWAS, som
         session: Dict[str, Any],
         intent: str = "general",
         usage_tracker: Optional[Dict[str, Any]] = None,
+        summarize: bool = True,
+        combined_min_genes: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Generate final response from tool results"""
+        """Generate final response from tool results; summarize=False skips the summary model call.
+
+        combined_min_genes: the smallest gene-list batch drawn as one combined heatmap instead of a
+        plot per gene (default _COMBINED_TILE_MIN_GENES).
+        """
         if not results:
             # Use LLM to generate a natural response for conversational queries
             try:
@@ -3779,7 +4018,9 @@ Please provide a helpful, natural, and professional response. If they are just g
         # If LinkedOmics tools were used, format them nicely as markdown
         if has_linkedomics_results:
             try:
-                fmt = self._format_linkedomics_results(results, query, session_id=session.get("id", ""))
+                fmt = self._format_linkedomics_results(
+                    results, query, session_id=session.get("id", ""), combined_min_genes=combined_min_genes,
+                )
                 message = fmt["message"]
                 visualizations = fmt.get("visualizations", [])
                 rendered_ids = fmt.get("rendered_tool_ids", set())
@@ -3795,7 +4036,7 @@ Please provide a helpful, natural, and professional response. If they are just g
                     ]
                 else:
                     tools_used = list(results.keys())
-                summary = await self._llm_summarize_tool_results(query, results, usage_tracker=usage_tracker)
+                summary = await self._llm_summarize_tool_results(query, results, usage_tracker=usage_tracker) if summarize else ""
                 # Mixed LinkedOmics + literature responses should keep the
                 # LangGraph-authored narrative while still attaching the
                 # visualization objects produced by the LinkedOmics formatter.
@@ -3953,7 +4194,7 @@ Please provide a clear, informative response about this gene. Include the key de
                 else:
                     formatted_results.append(f"**{tool_id}**:\n{display_result}")
             message = f"I found the following information:\n\n" + "\n\n".join(formatted_results)
-        summary = await self._llm_summarize_tool_results(query, results, usage_tracker=usage_tracker)
+        summary = await self._llm_summarize_tool_results(query, results, usage_tracker=usage_tracker) if summarize else ""
         return {
             "success": True,
             "summary": summary or "",
@@ -3963,7 +4204,9 @@ Please provide a clear, informative response about this gene. Include the key de
             "raw_results": results
         }
 
-    def _format_linkedomics_results(self, results: Dict[str, Any], query: str = "", session_id: str = "") -> Dict[str, Any]:
+    def _format_linkedomics_results(
+        self, results: Dict[str, Any], query: str = "", session_id: str = "", combined_min_genes: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Format LinkedOmics MCP tool outputs into nice markdown for chat UI.
 
         Returns a dict with keys:
@@ -4356,10 +4599,26 @@ Please provide a clear, informative response about this gene. Include the key de
                         for c in cancers_:
                             ls.append(f"| {c} | {rd_.get(c,'-')} | {pd_.get(c,'-')} |")
                         ls.append("")
-                    ls.append(f"> **Source:** [LinkedOmics](#source:linkedomics) · {s_desc}")
+                    ls.append(f"> **Source:** [LinkedOmicsKB](#source:cptac) · {s_desc}")
                     return "\n".join(ls) + "\n"
 
-                if batch_data:
+                combined_fig = (
+                    _generate_gene_list_tile_static(batch_data, is_survival=is_surv)
+                    if batch_data and len(batch_data) >= (combined_min_genes or _COMBINED_TILE_MIN_GENES) else None
+                )
+                if combined_fig:
+                    viz_id = _uuid.uuid4().hex
+                    _visualizations.append({
+                        "type": "static_plot",
+                        "id": viz_id,
+                        "title": combined_fig["title"],
+                        **{k: combined_fig[k] for k in ("png_b64", "svg", "csv")},
+                    })
+                    sections.append(
+                        f"## {base_title} - {len(batch_data)} genes{subtitle}\n\n[PLOT:{viz_id}]\n\n"
+                        f"> **Source:** [LinkedOmicsKB](#source:cptac) · {source_desc}\n"
+                    )
+                elif batch_data:
                     for g, g_result in batch_data.items():
                         if isinstance(g_result, dict) and ("protein_level" in g_result or "RNA_level" in g_result):
                             sec = _render_single_gene_section(g, g_result, base_title, subtitle, source_desc, col_rna, col_prot)
@@ -4412,7 +4671,9 @@ Please provide a clear, informative response about this gene. Include the key de
                         return {e["cohort"] for e in val if isinstance(e, dict) and "cohort" in e}
                     return {c for c in _GRID_COHORTS if _re2.search(rf'\b{_re2.escape(c)}\b', str(val))}
 
-                for g_sym, r in entries:
+                if len(entries) > _BATCH_PLOT_GENE_LIMIT:
+                    sections.append(_batch_plot_note(len(entries)))
+                for g_sym, r in entries[:_BATCH_PLOT_GENE_LIMIT]:
                     title = f"Drug target profile — {g_sym}"
                     md = [f"## {title}", ""]
 
@@ -4616,7 +4877,9 @@ Please provide a clear, informative response about this gene. Include the key de
                     else:
                         md.extend(_trial_scope_lines("the requested genes", signal_label="expression", batch=True))
                         md.append("")
-                        for protein, result in raw_data.items():
+                        if len(raw_data) > _BATCH_PLOT_GENE_LIMIT:
+                            md.append(_batch_plot_note(len(raw_data)))
+                        for protein, result in list(raw_data.items())[:_BATCH_PLOT_GENE_LIMIT]:
                             if not isinstance(result, dict):
                                 continue
                             if result.get("status") != "available":
@@ -4938,6 +5201,68 @@ Please provide a clear, informative response about this gene. Include the key de
                 _rendered_tool_ids.add(tool_id)
                 continue
 
+            if tool_id.endswith("match_signature_to_treatment_response"):
+                # A call the tool server rejected (an argument in the wrong form) has no status; the
+                # model retries it, and the summary explains real failures
+                if not isinstance(parsed, dict) or "status" not in parsed:
+                    continue
+                signature = parsed.get("signature") or {}
+                study_rows = parsed.get("results") or []
+                n_genes = signature.get("genes_used")
+                md = [f"## Treatment response matching — {n_genes} genes" if n_genes else "## Treatment response matching"]
+                if parsed.get("status") != "available" or not study_rows:
+                    md.append(f"_{parsed.get('message') or 'No study could be tested.'}_")
+                else:
+                    filters = parsed.get("filters") or {}
+                    scope = ", ".join(x for x in [", ".join(filters.get("cancers") or []), filters.get("treatment") or ""] if x)
+                    md.append(
+                        f"Tested in **{parsed.get('studies_tested')}** trial-linked studies{f' ({scope})' if scope else ''}; "
+                        f"{signature.get('genes_found')} of {signature.get('genes_used')} genes are measured in at least one study."
+                    )
+                    md.append("")
+                    for c in parsed.get("by_treatment_class") or []:
+                        up, down = c.get("higher_in_responders", 0), c.get("higher_in_non_responders", 0)
+                        side, count = ("responders", up) if up >= down else ("non-responders", down)
+                        md.append(f"- **{c.get('treatment_class')}:** higher in {side} in {count} of {c.get('studies')} "
+                                  f"studies ({c.get('fdr_below_0_05')} with FDR < 0.05)")
+                    md.append("")
+                    plot = _generate_signature_dot_plot(study_rows, n_genes)
+                    if plot:
+                        viz_id = _uuid.uuid4().hex
+                        _visualizations.append({"type": "static_plot", "id": viz_id, "title": plot["title"],
+                                                **{k: plot[k] for k in ("png_b64", "svg", "csv")}})
+                        md.extend([f"[PLOT:{viz_id}]", ""])
+                    # Arms of one trial stay next to each other, ordered by the trial's best FDR
+                    best = {}
+                    for r in study_rows:
+                        best[r.get("series")] = min(best.get(r.get("series"), 1.0), r.get("fdr", 1.0))
+                    ordered = sorted(study_rows, key=lambda r: (best[r.get("series")], str(r.get("series")), r.get("fdr", 1.0)))
+
+                    def _fmt_fdr(q: float) -> str:
+                        return f"{q:.1e}" if q < 0.001 else f"{q:.3f}"
+
+                    md.append("| Study | Cancer | Treatment | R / NR | Higher in | Score | FDR | Driving genes |")
+                    md.append("|---|---|---|---|---|---|---|---|")
+                    for r in ordered:
+                        treatment = ", ".join(t.strip() for t in str(r.get("treatment", "")).split(",") if t.strip())
+                        md.append(
+                            f"| {r.get('study_id', '')} | {r.get('cancer', '')} | {treatment} "
+                            f"| {r.get('responders')} / {r.get('non_responders')}{' †' if r.get('small_study') else ''} "
+                            f"| {r.get('higher_in')} | {r.get('score', 0):+.2f} | {_fmt_fdr(r.get('fdr', 1.0))} "
+                            f"| {', '.join(g.get('gene', '') for g in (r.get('driving_genes') or [])[:3])} |"
+                        )
+                    md.append("")
+                    md.append(
+                        "_R / NR: responders / non-responders; † marks studies with fewer than 10 in either group. Score "
+                        "runs from −1 (the signature's genes rank toward non-responders) to +1 (toward responders). "
+                        "Significance is judged on each study's patients as well as its genes. These are associations in "
+                        "past studies, not proof that the signature predicts response._"
+                    )
+                md.append("\n> **Source:** [LinkedOmics Trials](#source:trials)")
+                sections.append("\n".join(md) + "\n")
+                _rendered_tool_ids.add(tool_id)
+                continue
+
             if tool_id.endswith("rank_study_response_genes") or tool_id.endswith("rank_study_response_gene_sets"):
                 if not isinstance(parsed, dict):
                     continue
@@ -5038,7 +5363,7 @@ Please provide a clear, informative response about this gene. Include the key de
                                 else:
                                     md.append("_No records._")
 
-                    md.append("\n> **Source:** [LinkedOmics](#source:linkedomics)")
+                    md.append("\n> **Source:** [LinkedOmicsKB](#source:cptac)")
                     return "\n".join(md) + "\n"
 
                 if tool_id.endswith("batch_analyze_cptac_cis_associations"):
@@ -5046,7 +5371,9 @@ Please provide a clear, informative response about this gene. Include the key de
                     fallback_applied_pairs = parsed.get("applied_pairs") or []
                     fallback_applied_cancers = parsed.get("applied_cancers") or []
                     if isinstance(batch_data, dict) and batch_data:
-                        for batch_gene, batch_payload in batch_data.items():
+                        if len(batch_data) > _BATCH_PLOT_GENE_LIMIT:
+                            sections.append(_batch_plot_note(len(batch_data)))
+                        for batch_gene, batch_payload in list(batch_data.items())[:_BATCH_PLOT_GENE_LIMIT]:
                             sec = _render_single_cis_section(
                                 batch_gene,
                                 batch_payload,
@@ -5188,7 +5515,7 @@ Please provide a clear, informative response about this gene. Include the key de
                                 md.append(f"_(showing 20 of {len(results_list)} results)_")
                             md.append("")
 
-                md.append("> **Source:** [LinkedOmics TCGA](#source:linkedomics)")
+                md.append("> **Source:** [LinkedOmics](#source:tcga)")
                 sections.append("\n".join(md) + "\n")
                 if len(sections) > _sections_before:
                     _rendered_tool_ids.add(tool_id)
@@ -5347,7 +5674,7 @@ Please provide a clear, informative response about this gene. Include the key de
                     else:
                         md.append("_No significant associations found at FDR < 0.05._")
                     md.append("")
-                    md.append(f"> **Source:** [LinkedOmics](#source:linkedomics) · TCGA dataset")
+                    md.append(f"> **Source:** [LinkedOmics](#source:tcga) · TCGA dataset")
                 elif mode == 3 and not cohort_key_k:
                     omics_label = _OMICS_LABEL_PRE.get(omics_query, omics_query)
                     section_title = f"TCGA Survival Analysis — {g} ({omics_label}, all cohorts)"
@@ -5380,7 +5707,7 @@ Please provide a clear, informative response about this gene. Include the key de
                             md.append(f"| {c} | {c_full} | {f'{hr:.4f}' if hr is not None else '—'} | {f'{pval:.4e}' if pval is not None else '—'} | {n_tot if n_tot is not None else '—'} | {'✓' if pval is not None and pval < 0.05 else ''} |")
                     else:
                         sorted_results = sorted(all_results, key=lambda r: float(r.get("pvalue") or 1.0))
-                    md.append("\n> **Source:** [LinkedOmics](#source:linkedomics) · TCGA dataset")
+                    md.append("\n> **Source:** [LinkedOmics](#source:tcga) · TCGA dataset")
                     # KM plots for significant cohorts when samples are available
                     for res in [r for r in sorted_results if (r.get("pvalue") or 1.0) < 0.05][:5]:
                         c = res.get("cohort", "")
@@ -5433,7 +5760,7 @@ Please provide a clear, informative response about this gene. Include the key de
                             if pval is not None: stats.append(f"p={pval:.4f}")
                             if n_tot is not None: stats.append(f"n={n_tot}")
                             md.append(f"\n**{omics_label}**: " + (", ".join(stats) if stats else "no data"))
-                    md.append("\n> **Source:** [LinkedOmics](#source:linkedomics) · TCGA dataset")
+                    md.append("\n> **Source:** [LinkedOmics](#source:tcga) · TCGA dataset")
                 sections.append("\n".join(md) + "\n")
                 if len(sections) > _sections_before:
                     _rendered_tool_ids.add(tool_id)

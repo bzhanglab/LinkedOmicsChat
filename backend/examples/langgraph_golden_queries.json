@@ -611,6 +611,135 @@
         "literature::search_pubmed_articles"
       ],
       "notes": "Six-tool clinical deep dive covering the full translational pipeline for ERBB2/HER2."
+    },
+    {
+      "id": "gene_report_fixed_steps",
+      "query": "Report on ERBB2",
+      "expected_tools_all": [
+        "linkedomics::compare_cptac_tumor_normal_expression",
+        "linkedomics::analyze_cptac_gene_survival_associations",
+        "linkedomics::analyze_tcga_survival_associations",
+        "linkedomics::get_drug_target_profile",
+        "linkedomics::search_gene_response_trials",
+        "linkedomics::get_funmap_functional_neighborhood",
+        "literature::search_pubmed_articles"
+      ],
+      "forbidden_tools": [
+        "gene_utils::resolve_gene_identifier",
+        "linkedomics::analyze_cptac_cis_associations",
+        "linkedomics::analyze_tcga_cis_associations",
+        "linkedomics::run_webgestalt_go_enrichment"
+      ],
+      "notes": "\"Report on <gene>\" runs the gene report's fixed seven analyses without the model choosing tools; the forbidden tools are ones the model might pick for a report but the fixed steps never use."
+    },
+    {
+      "id": "repeat_two_steps_two_genes",
+      "query": "Repeat the analyses for 2 genes",
+      "repeat": {
+        "tool_calls": [
+          {
+            "tool_id": "linkedomics::compare_cptac_tumor_normal_expression",
+            "arguments": {
+              "protein": "SPP1"
+            }
+          },
+          {
+            "tool_id": "linkedomics::analyze_tcga_survival_associations",
+            "arguments": {
+              "gene": "SPP1",
+              "omics": "RNAseq"
+            }
+          }
+        ],
+        "genes": [
+          "TP53",
+          "EGFR"
+        ]
+      },
+      "expected_tools_all": [
+        "linkedomics::batch_compare_cptac_tumor_normal_expression",
+        "linkedomics::analyze_tcga_survival_associations"
+      ],
+      "forbidden_tools": [
+        "linkedomics::compare_cptac_tumor_normal_expression"
+      ],
+      "notes": "Repeat for other genes runs an earlier answer's steps without the model: a CPTAC step becomes one batch call for all genes, and TCGA survival, which has no batch tool, runs once per gene."
+    },
+    {
+      "id": "gene_list_enrichment_whole_list",
+      "query": "Which GO biological processes are enriched in my list?",
+      "gene_list": {
+        "name": "test list",
+        "genes": [
+          "TP53",
+          "EGFR",
+          "KRAS",
+          "MYC",
+          "PTEN",
+          "PIK3CA",
+          "BRAF",
+          "CDK4",
+          "ERBB2",
+          "RB1",
+          "CDKN2A",
+          "SMAD4",
+          "APC",
+          "ATM",
+          "BRCA1",
+          "BRCA2",
+          "NRAS",
+          "IDH1",
+          "VHL",
+          "NF1"
+        ]
+      },
+      "expected_tools_all": [
+        "linkedomics::run_webgestalt_go_enrichment"
+      ],
+      "forbidden_tools": [
+        "linkedomics::batch_compare_cptac_tumor_normal_expression",
+        "linkedomics::batch_get_drug_target_profiles",
+        "linkedomics::batch_search_gene_response_trials"
+      ],
+      "notes": "An attached gene list reaches the tools through the MY_LIST placeholder; without the list the model has nothing to enrich and asks for genes instead."
+    },
+    {
+      "id": "gene_list_targets_batch",
+      "query": "Which genes in my list are druggable targets?",
+      "gene_list": {
+        "name": "test list",
+        "genes": [
+          "TP53",
+          "EGFR",
+          "KRAS",
+          "MYC",
+          "PTEN",
+          "PIK3CA",
+          "BRAF",
+          "CDK4",
+          "ERBB2",
+          "RB1",
+          "CDKN2A",
+          "SMAD4",
+          "APC",
+          "ATM",
+          "BRCA1",
+          "BRCA2",
+          "NRAS",
+          "IDH1",
+          "VHL",
+          "NF1"
+        ]
+      },
+      "expected_tools_all": [
+        "linkedomics::batch_get_drug_target_profiles"
+      ],
+      "forbidden_tools": [
+        "linkedomics::get_drug_target_profile",
+        "linkedomics::search_gene_response_trials",
+        "linkedomics::batch_search_gene_response_trials"
+      ],
+      "notes": "A per-gene question about an attached list uses the batch tool with the list (the first 50 genes), not one call per gene, and no trial tools."
     }
   ]
 }

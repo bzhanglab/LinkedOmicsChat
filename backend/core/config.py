@@ -178,6 +178,13 @@ class Settings(BaseSettings):
     TOOL_RATE_LIMIT_ENABLED: bool = True
     TOOL_GUEST_RATE_LIMIT_PER_HOUR: int = 30
     TOOL_USER_RATE_LIMIT_PER_HOUR: int = 120
+
+    # Open MCP service (/api/v1/mcp): the tools for outside AI assistants, limited per client address.
+    # MCP_BLOCKED_CLIENTS takes comma-separated addresses, or client IDs as the usage log records them.
+    # Off by default, so opening it is a deliberate step: set MCP_SERVICE_ENABLED=true in the .env
+    MCP_SERVICE_ENABLED: bool = False
+    MCP_RATE_LIMIT_PER_HOUR: int = 100
+    MCP_BLOCKED_CLIENTS: str = ""
     
     model_config = SettingsConfigDict(
         env_file=".env",
