@@ -740,6 +740,28 @@
         "linkedomics::batch_search_gene_response_trials"
       ],
       "notes": "A per-gene question about an attached list uses the batch tool with the list (the first 50 genes), not one call per gene, and no trial tools."
+    },
+    {
+      "id": "trials_signature_group_question",
+      "query": "Do these genes lean toward responders or non-responders to chemotherapy: MKI67, TOP2A, BIRC5, CCNB1, AURKA, CDK1, BUB1, PLK1?",
+      "expected_tools_all": [
+        "linkedomics::match_signature_to_treatment_response"
+      ],
+      "forbidden_tools": [
+        "linkedomics::batch_search_gene_response_trials"
+      ],
+      "notes": "A question about the genes together goes to signature matching, not the per-gene search; before the 2026-12-14 description change both the chat and Claude through MCP answered it gene by gene."
+    },
+    {
+      "id": "trials_per_gene_five_genes",
+      "query": "For each of these genes, which drugs is high expression linked to resistance to: ESR1, ERBB2, EGFR, KRAS, MYC?",
+      "expected_tools_all": [
+        "linkedomics::batch_search_gene_response_trials"
+      ],
+      "forbidden_tools": [
+        "linkedomics::match_signature_to_treatment_response"
+      ],
+      "notes": "Five or more genes asked about one by one stay with the per-gene search, so the signature-matching pointer doesn't pull per-gene questions."
     }
   ]
 }
