@@ -1256,6 +1256,8 @@ def batch_search_gene_response_trials(proteins: list[str]) -> dict[str, Any]:
     - Expression-associated drug response
     - Gene–drug association
 
+    To test the genes together as one signature ("Do these genes lean toward responders?"), use
+    `match_signature_to_treatment_response` instead; this tool reports each gene on its own.
 
     Use cases:
     - "Which drugs are patients likely to be resistant to if they have high ESR1 or TP53 expression?"
